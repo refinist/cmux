@@ -161,13 +161,16 @@ class Bootstrap(unittest.TestCase):
 
     def test_a_sparse_checkout_hooks_javascript_too(self) -> None:
         # The fetched copy carries fetch_hook.cjs, so node in a job with no checkout copy is tagged as well
-        # (#81676 review F2: the curl list had only env.sh gh sitecustomize.py isolated.py).
+        # (#81676 review F2: the curl list had only env.sh gh sitecustomize.py isolated.py). The copy goes where the
+        # workflows' loader finds it for JavaScript action steps; the bash step's own NODE_OPTIONS gets the loader
+        # dropped and nothing added, since its children inherit it (cmux#81676: agent hooks persisted it).
         hook = self.temp / "api-call-log" / "js" / "fetch_hook.cjs"
         def check(value: str) -> None:
-            done = self.step(value, 'echo "$NODE_OPTIONS"', extra_env={"NODE_OPTIONS": loader()})
+            done = self.step(value, 'echo "${NODE_OPTIONS-unset}"', extra_env={"NODE_OPTIONS": loader()})
             self.assertEqual(done.returncode, 0, done.stderr)
-            self.assertEqual(done.stdout.strip(), f"--require={hook}", done.stderr)
+            self.assertEqual(done.stdout.strip(), "unset", done.stderr)
             self.assertTrue(hook.is_file(), self.fetches())
+            self.assertEqual(hook.read_bytes(), (LOG / "fetch_hook.cjs").read_bytes())
         self.each_value(check)
 
     def test_a_step_that_loads_no_log_still_drops_the_javascript_loader(self) -> None:
