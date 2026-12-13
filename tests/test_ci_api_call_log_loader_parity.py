@@ -44,7 +44,10 @@ NODE_WORD = re.compile(r"(?<![\w./-])(?:node|npm|npx|yarn|pnpm|bun|bunx)(?![\w./
 
 def strip_prefix() -> str:
     """The loader text env.sh's `case` matches on."""
-    m = re.search(r'\*" (--import=data:text/javascript,[^"]*)"\*\)', ENV_SH.read_text())
+    text = ENV_SH.read_text()
+    # The `case` names the loader inline, or through a variable it sets first (ci-stable's env.sh, cmux-infra#7222).
+    m = re.search(r'\*" (--import=data:text/javascript,[^"]*)"\*\)', text) or re.search(
+        r'^_api_call_log_loader="(--import=data:text/javascript,[^"]*)"$', text, re.M)
     if not m:
         raise AssertionError("env.sh has no `case` pattern for the --import=data: loader")
     return m.group(1)
