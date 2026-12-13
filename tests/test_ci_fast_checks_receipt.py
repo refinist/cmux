@@ -114,8 +114,9 @@ class FastChecksReceiptTests(unittest.TestCase):
         self.assertEqual(body.count("/proc/meminfo"), launches)
         self.assertEqual(body.count("'hw.memsize'"), launches)
         self.assertEqual(body.count("max(4096, mem * 3 // 4)"), launches)
-        # the step's env header must stay exactly the five receipt keys: no new env: key
-        self.assertNotIn("NODE_OPTIONS:", body)
+        # the step's env header must stay exactly the five receipt keys: no new env: key. A YAML key, not the text:
+        # the workflow's BASH_ENV one-liner expands ${NODE_OPTIONS:-} (cmux#81869), which sets no key.
+        self.assertIsNone(re.search(r"(?m)^\s*NODE_OPTIONS\s*:", body))
 
 
 if __name__ == "__main__":
