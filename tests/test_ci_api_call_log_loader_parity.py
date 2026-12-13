@@ -54,6 +54,11 @@ def workflows() -> dict[str, dict]:
     return {p.name: (yaml.safe_load(p.read_text()) or {}) for p in sorted(WORKFLOWS.glob("*.y*ml"))}
 
 
+def pull_request_target(doc: object) -> bool:
+    on = (doc.get(True, doc.get("on")) if isinstance(doc, dict) else None) or {}
+    return "pull_request_target" in ([on] if isinstance(on, str) else list(on))
+
+
 def loader_drift(docs: dict[str, dict], prefix: str) -> list[str]:
     """Each problem with the workflows' loaders, one line each; empty when all are one string env.sh strips."""
     problems = []
@@ -63,6 +68,10 @@ def loader_drift(docs: dict[str, dict], prefix: str) -> list[str]:
         if name in NO_LOADER:
             if value is not None:
                 problems.append(f"{name}: listed in NO_LOADER, but sets NODE_OPTIONS")
+            continue
+        if value is None and "BASH_ENV" not in (doc.get("env") or {}) and pull_request_target(doc):
+            # The rule test_ci_api_call_log_bootstrap.py applies: a pull_request_target workflow that loads no
+            # log (its jobs hold the base's secrets) has no bash step that strips the loader, so it carries none.
             continue
         if value is None:
             problems.append(f"{name}: no top-level NODE_OPTIONS loader (or list it in NO_LOADER with its reason)")
@@ -124,6 +133,10 @@ class LoaderParity(unittest.TestCase):
         docs["b.yml"]["env"]["NODE_OPTIONS"] = good + " --no-warnings"
         self.assertTrue(any("one word" in p for p in loader_drift(docs, prefix)))
         del docs["b.yml"]["env"]
+        self.assertTrue(any("no top-level" in p for p in loader_drift(docs, prefix)))
+        docs["b.yml"][True] = {"pull_request_target": {}}
+        self.assertEqual(loader_drift(docs, prefix), [])
+        docs["b.yml"]["env"] = {"BASH_ENV": "x"}
         self.assertTrue(any("no top-level" in p for p in loader_drift(docs, prefix)))
 
     def test_no_step_hands_the_loader_to_a_node_outside_bash(self) -> None:
