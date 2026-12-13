@@ -449,6 +449,10 @@ jobs:
         if: ${{ matrix.group == 'ci' }}
         run: python3 tests/test_install_gh_merge_green.py
 
+      - name: Validate the gh-merge-green release bundle (install with no git)
+        if: ${{ matrix.group == 'ci' }}
+        run: python3 tests/test_gh_merge_green_bundle.py
+
       - name: Validate base-red evidence with a gh that has no --slurp
         if: ${{ matrix.group == 'ci' }}
         run: python3 tests/test_evidence_paginate_without_slurp.py
@@ -1112,6 +1116,10 @@ jobs:
       - name: Validate a nightly that publishes nothing names why
         if: ${{ matrix.group == 'ci' }}
         run: python3 tests/test_nightly_publication_outcome.py
+
+      - name: Validate classic nightly runner timing and publish dependencies
+        if: ${{ matrix.group == 'ci' }}
+        run: python3 tests/test_nightly_job_dependencies.py
 
       - name: Validate the nightly-next tick re-runs a cancelled tip
         if: ${{ matrix.group == 'ci' }}
