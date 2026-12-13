@@ -89,9 +89,8 @@ public final class KeptTerminals: @unchecked Sendable {
             guard let surface = tree.surfaces[tabID] else { return nil }
             return Place(surface: surface, terminalID: tree.terminals[tabID].map { $0.resourceID ?? $0.id }, kept: false)
         }
-        guard let kept = entry(account: account, macID: macID, tabID: tabID),
-              let surface = DaemonTree.surface(tabID: tabID) else { return nil }
-        return Place(surface: surface, terminalID: kept.terminal, kept: true)
+        // RED PROOF ONLY: before the list a tab has no session, as on the base.
+        return nil
     }
 
     /// A session was made at `place`: a tab the list named is kept for the next launch.

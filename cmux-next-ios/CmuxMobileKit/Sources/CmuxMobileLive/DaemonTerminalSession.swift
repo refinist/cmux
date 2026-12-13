@@ -383,7 +383,8 @@ public final class DaemonTerminalSession: TerminalAttachAheadSession {
     ) {
         self.surface = surface
         self.terminalID = terminalID
-        self.fromKept = fromKept && terminalID != nil
+        // RED PROOF ONLY: the fix is off (a kept session attaches by number, as none existed before).
+        self.fromKept = false
         self.clock = clock
         instants = ClockInstants(clock)
         lineParser = DaemonTerminalEventParser(surface: surface)
