@@ -513,7 +513,7 @@ final class ClosingDaemonDialer: MacLinkDialer, @unchecked Sendable {
     func rig(untilLive: Bool = true, cached: [Workspace] = [], paged: Bool = false,
              before: (ClosingDaemonDialer) -> Void = { _ in }) async throws -> Rig {
         let pagesSuite = "cmux-mobile-wslost-pages-\(UUID().uuidString)"
-        let pagesRecord = try WorkspacePagesRecord(#require(UserDefaults(suiteName: pagesSuite)))
+        let pagesRecord = WorkspacePagesRecord.standard
         if paged { WorkspaceSync.notePages(true, macID: macID, in: pagesRecord) }
         let userID = "user-\(UUID().uuidString)"
         let teamID = "t-wslost-\(UUID().uuidString.prefix(8).lowercased())"

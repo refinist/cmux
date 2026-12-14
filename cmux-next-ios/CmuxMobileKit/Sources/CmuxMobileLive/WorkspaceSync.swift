@@ -1519,7 +1519,7 @@ public final class WorkspaceSync {
     nonisolated static let pagesLock = OSAllocatedUnfairLock()
 
     nonisolated static func note(_ macID: String, in key: String, _ listed: Bool, of record: WorkspacePagesRecord) {
-        pagesLock.withLockUnchecked {
+        do {
             let defaults = record.defaults
             var macs = defaults.stringArray(forKey: key) ?? []
             guard macs.contains(macID) != listed else { return }
