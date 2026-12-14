@@ -30,8 +30,8 @@ public nonisolated struct DesignSettingsHeld: SuiteTrait, TestTrait, TestScoping
         }
     }
 
-    /// The settings a test changes, kept to put back.
-    struct Snapshot: Sendable {
+    /// The settings a test changes, kept to put back (a test's own `defer` uses it too).
+    public struct Snapshot: Sendable {
         let densityTokens: DensityTokens
         let chromeStyle: ChromeStyle
         let sidebarSurface: SidebarSurface
@@ -41,14 +41,14 @@ public nonisolated struct DesignSettingsHeld: SuiteTrait, TestTrait, TestScoping
         let liquidGlass: Bool
         let themeSlots: [String: String]
 
-        @MainActor static func take() -> Snapshot {
+        @MainActor public static func take() -> Snapshot {
             let d = DesignSettings.shared
             return Snapshot(densityTokens: d.densityTokens, chromeStyle: d.chromeStyle, sidebarSurface: d.sidebarSurface,
                             toolbarButtonStyle: d.toolbarButtonStyle, titleAreaContrast: d.titleAreaContrast,
                             previousGlass: d.previousGlass, liquidGlass: d.liquidGlass, themeSlots: d.themeSlots)
         }
 
-        @MainActor func restore() {
+        @MainActor public func restore() {
             let d = DesignSettings.shared
             d.densityTokens = densityTokens
             d.chromeStyle = chromeStyle
