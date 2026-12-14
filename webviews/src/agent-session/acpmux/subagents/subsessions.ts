@@ -547,6 +547,17 @@ export class SubsessionStore {
           return { removed: [], upserts: added };
       }
     }
+    // Chats removed from the last list: every remaining entry is the same object in the same order.
+    if (last && sessions.length < last.length && rows.size === last.length) {
+      let kept = 0;
+      const removed: string[] = [];
+      for (let at = 0; at < last.length; at += 1) {
+        const entry = last[at]!;
+        if (kept < sessions.length && sessions[kept] === entry) kept += 1;
+        else removed.push(entry.sessionId);
+      }
+      if (kept === sessions.length) return { removed, upserts: [] };
+    }
     const upserts: AcpmuxSessionEntry[] = [];
     const seen = new Set<string>();
     let added = 0;
