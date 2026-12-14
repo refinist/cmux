@@ -1585,6 +1585,8 @@ final class ClosingDaemonDialer: MacLinkDialer, @unchecked Sendable {
         // The drop: nothing goes through for 15 s, and the link's phase never says so. New channels
         // open into nothing.
         rig.dialer.holdsDaemon = true
+        // RED: what another suite's rig does when it binds its own "m1" (a Mac that does not page).
+        WorkspaceSync.notePages(false, macID: "m1")
         for second in 1...15 {
             rig.clock.advance(by: .seconds(1))
             try await letWokenTasksRun()
