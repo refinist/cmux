@@ -256,7 +256,10 @@ fn jpeg_to_i420_timed(jpeg: &[u8], width: u32, height: u32) -> Result<(I420, Ins
     for r in 0..h.min(src_h) {
         let dst = &mut picture.y[r * w..r * w + w.min(src_w)];
         for (out, px) in dst.iter_mut().zip(row(r).chunks_exact(channels)) {
-            *out = t.luma[if channels == 3 { luma_709(px) } else { usize::from(px[0]) }];
+            *out = match channels {
+                3 => luma_709(ycc_to_rgb(px)),
+                _ => t.luma[usize::from(px[0])],
+            };
         }
     }
     if channels == 3 {
@@ -266,49 +269,39 @@ fn jpeg_to_i420_timed(jpeg: &[u8], width: u32, height: u32) -> Result<(I420, Ins
             let (u, v) = (&mut picture.u[r / 2 * half..], &mut picture.v[r / 2 * half..]);
             for x in 0..cw / 2 {
                 let (i, j) = (2 * x * 3, 2 * x * 3 + 3);
-                let avg = |k: usize| {
-                    let sum = u32::from(a[i + k]) + u32::from(a[j + k]);
-                    let sum = sum + u32::from(b[i + k]) + u32::from(b[j + k]);
-                    usize::try_from((sum + 2) >> 2).unwrap_or(128)
-                };
-                let (cb, cr) = (signed(avg(1)), signed(avg(2)));
-                u[x] = t.chroma[chroma_709(cb, cr, CB_FROM_CB, CB_FROM_CR)];
-                v[x] = t.chroma[chroma_709(cb, cr, CR_FROM_CB, CR_FROM_CR)];
+                let quad = [&a[i..], &a[j..], &b[i..], &b[j..]].map(ycc_to_rgb);
+                let avg = |k: usize| (quad.iter().map(|p| p[k]).sum::<i32>() + 2) >> 2;
+                (u[x], v[x]) = chroma_709(avg(0), avg(1), avg(2));
             }
         }
     }
     Ok((picture, decoded))
 }
 
-// A JFIF JPEG's samples are BT.601 full range; the stream is BT.709 video range
-// (cmux_encode::color::SCREEN, what bgrx_rect_to_i420 makes). YCbCr 601 -> 709 is
-// linear, so it is one 3x3 matrix (the 709 matrix times the 601 inverse), here in
-// 1/65536: Y' = Y - 0.118188 Cb - 0.212685 Cr, Cb' = 1.018639 Cb + 0.114618 Cr,
-// Cr' = 0.075050 Cb + 1.025327 Cr (Cb, Cr centred on 0).
-const Y_FROM_CB: i32 = -7746;
-const Y_FROM_CR: i32 = -13939;
-const CB_FROM_CB: i32 = 66758;
-const CB_FROM_CR: i32 = 7512;
-const CR_FROM_CB: i32 = 4918;
-const CR_FROM_CR: i32 = 67196;
+// A JFIF JPEG's samples are BT.601 full-range YCbCr; the stream is BT.709 video
+// range (cmux_encode::color::SCREEN, since #51948). Going through RGB clamped to
+// 0..=255, per pixel and without a frame-sized buffer, gives what the decoder's RGB
+// and bgrx_rect_to_i420 give (the saturated blocks overshoot the gamut at 4:2:0
+// edges, and only the clamp brings them back).
 
-fn signed(c: usize) -> i32 {
-    i32::try_from(c).unwrap_or(128) - 128
+/// One Y, Cb, Cr sample to R, G, B (JFIF, 1/65536 fixed point), clamped.
+fn ycc_to_rgb(px: &[u8]) -> [i32; 3] {
+    let y = (i32::from(px[0]) << 16) + (1 << 15);
+    let (cb, cr) = (i32::from(px[1]) - 128, i32::from(px[2]) - 128);
+    let c = |v: i32| (v >> 16).clamp(0, 255);
+    [c(y + 91881 * cr), c(y - 22554 * cb - 46802 * cr), c(y + 116130 * cb)]
 }
 
-fn to_sample(fixed: i32) -> usize {
-    usize::try_from(((fixed + (1 << 15)) >> 16).clamp(0, 255)).unwrap_or(0)
+/// BT.709 video-range luma of clamped R, G, B: cmux_encode's `picture::luma`.
+fn luma_709([r, g, b]: [i32; 3]) -> u8 {
+    u8::try_from(((47 * r + 157 * g + 16 * b + 128) >> 8) + 16).unwrap_or(16)
 }
 
-/// Full-range BT.709 luma of one Y, Cb, Cr (BT.601) sample.
-fn luma_709(px: &[u8]) -> usize {
-    let (cb, cr) = (signed(usize::from(px[1])), signed(usize::from(px[2])));
-    to_sample((i32::from(px[0]) << 16) + Y_FROM_CB * cb + Y_FROM_CR * cr)
-}
-
-/// Full-range BT.709 chroma (128-centred) from BT.601 Cb, Cr centred on 0.
-fn chroma_709(cb: i32, cr: i32, from_cb: i32, from_cr: i32) -> usize {
-    to_sample((128 << 16) + from_cb * cb + from_cr * cr)
+/// BT.709 video-range Cb, Cr of a 2x2 average of R, G, B: cmux_encode's
+/// `picture::convert_band`.
+fn chroma_709(r: i32, g: i32, b: i32) -> (u8, u8) {
+    let c = |v: i32| u8::try_from(((v + 128) >> 8) + 128).unwrap_or(128);
+    (c(-26 * r - 86 * g + 112 * b), c(112 * r - 102 * g - 10 * b))
 }
 
 /// The first path, kept to measure against (`CMUX_RB_JPEG_VIA_RGB=1`): the
