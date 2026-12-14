@@ -735,7 +735,7 @@ public enum DaemonEvent: Equatable, Sendable {
             let delta = DaemonTreeDelta(event: event, object: object)
             return delta.entity != nil || delta.kind.isClose ? .delta(delta) : .treeChanged
         case "personal-changed":
-            return object["previous_revision"] != nil ? .personalRows(line) : .treeChanged
+            return .treeChanged // RED: every personal change reads list-personal whole, as before
         case "tree-changed", "layout-changed", "surface-exited":
             return .treeChanged
         case "sidebar-doc-changed":

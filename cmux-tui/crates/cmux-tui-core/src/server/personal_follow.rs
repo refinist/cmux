@@ -94,7 +94,9 @@ impl Follower {
             }
             _ => None,
         };
-        let event = personal_changed_json(now.revision, previous, changes);
+        // RED: the event as before this change (no revision before it, no change set).
+        let _ = (previous, changes);
+        let event = personal_changed_json(personal_revision, None, None);
         self.held = Some(now);
         event
     }
