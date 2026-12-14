@@ -397,8 +397,12 @@ def debt_kind(error: str) -> str:
 
 
 def catalog_name(path: Path, root: Path) -> str:
-    """A catalog's baseline key: its path from the repository root."""
+    """A catalog's baseline key: its path from the repository root. An entry file of a one-file-per-key table
+    (`<Table>.xcstrings.d/<key>.xcstrings`, scripts/cmux-next/string_catalogs.py) counts toward its table,
+    `<Table>.xcstrings`, so its debt is the table's as before the split."""
     path, root = path.resolve(), root.resolve()
+    if path.parent.name.endswith(".xcstrings.d"):
+        path = path.parent.with_name(path.parent.name[: -len(".d")])
     return path.relative_to(root).as_posix() if path.is_relative_to(root) else path.as_posix()
 
 
@@ -707,7 +711,11 @@ def main() -> int:
     if raised:
         failed = True
         over = {line.split(": ", 1)[0] for line in raised}
-        shown = [d for d, (catalog, _) in zip(diagnostics, findings) if catalog in over]
+        # Only the kinds that fail the check (DEBT_ENFORCED): a catalog's thousands of needs_review lines
+        # crowded the listing, and a change that translated strings moved other catalogs' needs_review lines
+        # into the first --limit, which the fast gate's line diff read as findings the change added.
+        shown = [d for d, (catalog, error) in zip(diagnostics, findings)
+                 if catalog in over and debt_kind(error) in DEBT_ENFORCED]
         for diagnostic in shown[:args.limit or None]:
             print(diagnostic, file=sys.stderr)
         print(f"localization debt grew past {baseline_path.name}; translate the new strings:", file=sys.stderr)

@@ -5,8 +5,7 @@
 import "../shared/desktop";
 import "../shared/transientMaterial";
 import "../../ui/ui.css";
-import { BridgePageClient, createPageClient, DEFER_MOUNT_NAME } from "../shared/pageClient";
-import { createMockClient } from "./mockProvider";
+import { createPageClient, BridgePageClient, DEFER_MOUNT_NAME } from "../shared/pageClient";
 import { mountSettingsPage } from "./mount";
 import type { HarnessRow } from "./ops";
 import "./page.css";
@@ -21,13 +20,15 @@ if (process.env.NODE_ENV !== "production" && !globalThis.__cmuxStrings) {
 
 const search = new URLSearchParams(location.search);
 const bridge = search.has("mock") ? null : createPageClient();
-let mock = bridge ? undefined : createMockClient().client;
+// The mock provider (and its fixtures) is a chunk of its own: the app's page never loads it.
+const createMockClient = bridge ? null : (await import("./mockProvider")).createMockClient;
+let mock = createMockClient?.().client;
 // A first-user journey cell (`?mock&journey=HARNESS:STATE`, scripts/first-user-journey): Agents lists
 // what the mock daemon's cell has, nothing else. Production drops this.
 if (bridge === null && process.env.NODE_ENV !== "production" && search.has("journey")) {
   const { journeyCell, journeySettingsHarnesses } = await import("../../agent-session/acpmux/journeyFixture");
   const cell = journeyCell();
-  if (cell) {
+  if (cell && createMockClient) {
     const created = createMockClient();
     created.provider.harnesses = {
       loading: false,
@@ -35,6 +36,16 @@ if (bridge === null && process.env.NODE_ENV !== "production" && search.has("jour
       harnesses: journeySettingsHarnesses(cell) as unknown as HarnessRow[],
       accounts: [],
     };
+    mock = created.client;
+  }
+}
+// A GitHub card state on the dev page (`?mock&github=merged|cliOnly|appOnly|empty`). Production drops this.
+if (bridge === null && process.env.NODE_ENV !== "production" && search.has("github") && createMockClient) {
+  const { mockGitHub } = await import("./mockProvider");
+  const fixture = mockGitHub[search.get("github") as keyof typeof mockGitHub];
+  if (fixture) {
+    const created = createMockClient();
+    created.provider.accounts = { ...created.provider.accounts, ...fixture };
     mock = created.client;
   }
 }

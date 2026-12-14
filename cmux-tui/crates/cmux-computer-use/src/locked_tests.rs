@@ -11,14 +11,21 @@ use crate::policy::PolicyConfig;
 fn table() -> Vec<(&'static str, Value, Kind)> {
     vec![
         ("status", json!({}), Kind::Engine),
+        ("list_displays", json!({}), Kind::Engine),
         ("list_machines", json!({}), Kind::Engine),
         ("list_apps", json!({}), Kind::Inventory),
         ("list_windows", json!({}), Kind::Inventory),
+        ("list_alerts", json!({}), Kind::Inventory),
+        ("dismiss_alert", json!({"alert_id": "9", "button": "OK"}), Kind::WindowInput),
         ("screenshot", json!({"window_id": "1"}), Kind::WindowLook),
         ("screenshot", json!({}), Kind::Display),
         ("screenshot", json!({"display": "1"}), Kind::Display),
         ("wait", json!({"window_id": "1"}), Kind::WindowLook),
         ("wait", json!({}), Kind::Display),
+        ("record", json!({"seconds": 1}), Kind::Display),
+        ("record", json!({"action": "start"}), Kind::Display),
+        ("record", json!({"action": "read", "recording_id": "r"}), Kind::Display),
+        ("record", json!({"action": "stop"}), Kind::Engine),
         ("get_ui_tree", json!({"window_id": "1"}), Kind::WindowLook),
         ("click", json!({"window_id": "1"}), Kind::WindowInput),
         ("click", json!({"window_id": "1", "delivery": "background"}), Kind::WindowInput),
@@ -29,6 +36,8 @@ fn table() -> Vec<(&'static str, Value, Kind)> {
         ("press_key", json!({"window_id": "1", "delivery": "foreground"}), Kind::Hid),
         ("drag", json!({"window_id": "1"}), Kind::WindowInput),
         ("drag", json!({"window_id": "1", "delivery": "foreground"}), Kind::Hid),
+        ("move_pointer", json!({"window_id": "1", "x": 1, "y": 1}), Kind::WindowInput),
+        ("move_pointer", json!({"window_id": "1", "delivery": "foreground"}), Kind::Hid),
         // An unknown delivery is not taken for background.
         ("click", json!({"window_id": "1", "delivery": "sideways"}), Kind::Hid),
         ("scroll", json!({"window_id": "1"}), Kind::WindowInput),
@@ -77,6 +86,7 @@ fn ctx() -> CallContext {
         call_id: None,
         origin: Origin::Local,
         tag: None,
+        scope: None,
     }
 }
 
@@ -201,4 +211,34 @@ fn the_setting_is_off_by_default_and_reads_camel_case() {
     assert!(!PolicyConfig::cloud_vm().while_locked);
     let c: PolicyConfig = serde_json::from_value(json!({"whileLocked": true})).unwrap();
     assert!(c.while_locked);
+}
+
+#[test]
+fn lock_transitions_are_enforced_in_an_existing_session() {
+    let (d, e) = engine(false, false);
+    let context = ctx();
+    let observe = json!({"window_id": "1"});
+    let input = json!({"window_id": "1", "text": "fixture", "observe": false});
+
+    let first = e.call(&context, "screenshot", &observe);
+    assert!(!first.is_error, "{:?}", first.body);
+
+    *d.locked.lock().unwrap() = true;
+    let captures = *d.captures.lock().unwrap();
+    let events = d.events().len();
+
+    assert!(is_locked(&e.call(&context, "screenshot", &observe)));
+    assert!(is_locked(&e.call(&context, "get_ui_tree", &observe)));
+    assert!(is_locked(&e.call(&context, "type_text", &input)));
+    assert_eq!(*d.captures.lock().unwrap(), captures);
+    assert_eq!(d.events().len(), events);
+
+    let status = e.call(&context, "status", &json!({}));
+    assert!(!status.is_error);
+    assert_eq!(status.body["screen_locked"], true);
+
+    *d.locked.lock().unwrap() = false;
+    let restored = e.call(&context, "screenshot", &observe);
+    assert!(!restored.is_error, "{:?}", restored.body);
+    assert!(*d.captures.lock().unwrap() > captures);
 }

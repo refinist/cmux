@@ -28,14 +28,54 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    Click { window: String, point: Option<Point>, element: Option<String>, count: u8 },
-    Type { window: String, element: Option<String>, text: String },
-    Keys { window: String, combo: KeyCombo },
-    Scroll { window: String, dx: f64, dy: f64 },
-    Drag { window: String, from: Point, to: Point },
-    SetValue { window: String, element: String, value: String },
-    Action { window: String, element: String, action: String },
+    Click {
+        window: String,
+        point: Option<Point>,
+        element: Option<String>,
+        count: u8,
+    },
+    Type {
+        window: String,
+        element: Option<String>,
+        text: String,
+    },
+    Keys {
+        window: String,
+        combo: KeyCombo,
+    },
+    Scroll {
+        window: String,
+        dx: f64,
+        dy: f64,
+    },
+    Drag {
+        window: String,
+        from: Point,
+        to: Point,
+    },
+    /// A pointer move with no press (a hover).
+    Move {
+        window: String,
+        point: Option<Point>,
+        element: Option<String>,
+        delivery: Delivery,
+    },
+    SetValue {
+        window: String,
+        element: String,
+        value: String,
+    },
+    Action {
+        window: String,
+        element: String,
+        action: String,
+    },
     Launch(String),
+    /// A system alert's button pressed ([`Desktop::press_alert_button`]).
+    AlertPress {
+        alert: String,
+        button: String,
+    },
 }
 
 pub struct FakeDesktop {
@@ -61,6 +101,9 @@ pub struct FakeDesktop {
     pub captures: Mutex<u32>,
     /// Full window lists read so far.
     pub window_lists: Mutex<u32>,
+    /// Calls to the window-overlap snapshot used for outcome comparison.
+    #[cfg(test)]
+    pub(crate) overlap_reads: Mutex<u32>,
     /// Where the person's pointer is.
     pub pointer: Mutex<Option<Point>>,
     /// From capture number `.0` on, the pixels are `.1` (an app that
@@ -110,6 +153,15 @@ pub struct FakeDesktop {
     pub shows: Mutex<Option<String>>,
     /// Set: a watch listens and reports these signals ([`Desktop::watch`]).
     pub signals: std::sync::Arc<Mutex<Option<Signals>>>,
+    /// Count observer registrations, including failed registrations.
+    #[cfg(test)]
+    pub(crate) watch_starts: Mutex<u32>,
+    /// An effect delivered during observer registration, before its first signal.
+    #[cfg(test)]
+    pub(crate) tree_on_watch: Mutex<Option<Element>>,
+    /// A deterministic blocking watch for engine tests; consumed by the next watch.
+    #[cfg(test)]
+    pub(crate) watch_override: Mutex<Option<Box<dyn Watch>>>,
     /// The pasteboard's change count ([`Desktop::world`]).
     pub pasteboard: Mutex<i64>,
     /// The next input writes to the pasteboard.
@@ -120,6 +172,8 @@ pub struct FakeDesktop {
     pub already: Mutex<bool>,
     /// Whether the app answers ([`Desktop::responsive`]).
     pub responsive: Mutex<Option<bool>>,
+    /// Number of explicit app responsiveness probes.
+    pub responsive_reads: Mutex<u32>,
     /// What a confirmed result reads back after the settle.
     pub confirms_on_reread: Mutex<Option<bool>>,
     /// The read-backs state no change (their wanted state held before).
@@ -139,6 +193,9 @@ pub struct FakeDesktop {
     pub reframed: Mutex<Vec<(String, Rect)>>,
     /// The screen is locked ([`Desktop::screen_locked`]).
     pub locked: Mutex<bool>,
+    /// The system alerts on screen ([`Desktop::system_alerts`]); a pressed
+    /// button takes its alert away.
+    pub alerts: Mutex<Vec<crate::alerts::RawAlert>>,
 }
 
 /// A fake watch: the signals the desktop's `signals` holds when read.
@@ -203,6 +260,8 @@ impl FakeDesktop {
             paint: Mutex::new(200),
             captures: Mutex::new(0),
             window_lists: Mutex::new(0),
+            #[cfg(test)]
+            overlap_reads: Mutex::new(0),
             pointer: Mutex::new(None),
             repaint_from: Mutex::new(None),
             opens_on_input: Mutex::new(None),
@@ -227,17 +286,25 @@ impl FakeDesktop {
             locked: Mutex::new(false),
             shows: Mutex::new(None),
             signals: std::sync::Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            watch_starts: Mutex::new(0),
+            #[cfg(test)]
+            tree_on_watch: Mutex::new(None),
+            #[cfg(test)]
+            watch_override: Mutex::new(None),
             pasteboard: Mutex::new(0),
             copies_on_input: Mutex::new(false),
             reads_back: Mutex::new(None),
             already: Mutex::new(false),
             responsive: Mutex::new(Some(true)),
+            responsive_reads: Mutex::new(0),
             confirms_on_reread: Mutex::new(Some(true)),
             unchanged: Mutex::new(false),
             reads_back_expect: Mutex::new(false),
             holds_after_step: Mutex::new(None),
             type_fails_at: Mutex::new(None),
             type_calls: Mutex::new(0),
+            alerts: Mutex::new(Vec::new()),
         }
     }
 
@@ -504,7 +571,25 @@ impl Desktop for FakeDesktop {
     fn window(&self, id: &str) -> DResult<Option<Window>> {
         Ok(self.windows.iter().find(|w| w.id == id).cloned().map(|w| self.reframe(w)))
     }
+    fn raise_window(&self, window_id: &str) -> DResult<u32> {
+        self.windows
+            .iter()
+            .find(|w| w.id == window_id)
+            .map(|w| w.pid)
+            .ok_or_else(|| DesktopError::TargetNotFound(format!("window {window_id}")))
+    }
     fn watch(&self, _window_id: &str) -> Option<Box<dyn Watch>> {
+        #[cfg(test)]
+        {
+            *lock(&self.watch_starts) += 1;
+            if let Some(tree) = lock(&self.tree_on_watch).take() {
+                *lock(&self.tree) = Some(tree);
+            }
+        }
+        #[cfg(test)]
+        if let Some(watch) = lock(&self.watch_override).take() {
+            return Some(watch);
+        }
         Some(Box::new(FakeWatch(self.signals.clone())))
     }
     fn read_back(&self, expect: &Expect) -> Option<bool> {
@@ -520,6 +605,7 @@ impl Desktop for FakeDesktop {
         self.read_back(expect)
     }
     fn responsive(&self, _window_id: &str) -> Option<bool> {
+        *lock(&self.responsive_reads) += 1;
         *lock(&self.responsive)
     }
     fn world(&self) -> Option<World> {
@@ -535,6 +621,10 @@ impl Desktop for FakeDesktop {
         Some(World { windows, pasteboard: Some(*lock(&self.pasteboard)), front_pid: None })
     }
     fn window_ids_over(&self, frame: &Rect) -> DResult<Vec<String>> {
+        #[cfg(test)]
+        {
+            *lock(&self.overlap_reads) += 1;
+        }
         let opened = self.opened.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut ids: Vec<String> = self
             .windows
@@ -555,6 +645,15 @@ impl Desktop for FakeDesktop {
 
     fn excludes_apps_from_display_capture(&self) -> bool {
         self.excludes_apps
+    }
+
+    fn frame_encoder(
+        &self,
+        width: u32,
+        height: u32,
+        _fps: u32,
+    ) -> DResult<Box<dyn crate::record::FrameEncoder>> {
+        Ok(Box::new(crate::record::synthetic::SyntheticEncoder::new(width, height)))
     }
 
     fn capture_apps(&self) -> DResult<Vec<App>> {
@@ -580,9 +679,7 @@ impl Desktop for FakeDesktop {
         let (frame, origin) = match target {
             CaptureTarget::Window(id) => {
                 let w = self
-                    .windows
-                    .iter()
-                    .find(|w| w.id == *id)
+                    .window(id)?
                     .ok_or_else(|| DesktopError::TargetNotFound(id.clone()))?;
                 (w.frame, Point { x: w.frame.x, y: w.frame.y })
             }
@@ -759,6 +856,15 @@ impl Desktop for FakeDesktop {
         self.push(Event::Scroll { window: target.window_id().into(), dx, dy });
         Ok(self.delivered())
     }
+    fn move_pointer(&self, target: &PointerTarget, delivery: Delivery) -> DResult<ActionOutcome> {
+        self.known(target.window_id())?;
+        let (point, element) = match target {
+            PointerTarget::Point { point, .. } => (Some(*point), None),
+            PointerTarget::Element { element_id, .. } => (None, Some(element_id.clone())),
+        };
+        self.push(Event::Move { window: target.window_id().into(), point, element, delivery });
+        Ok(self.delivered())
+    }
     fn drag(
         &self,
         window_id: &str,
@@ -858,6 +964,28 @@ impl Desktop for FakeDesktop {
         *lock(&self.menu_policy) = Some(policy);
     }
 
+    fn system_alerts(&self) -> DResult<Vec<crate::alerts::RawAlert>> {
+        Ok(lock(&self.alerts).clone())
+    }
+
+    fn press_alert_button(&self, alert: &crate::alerts::RawAlert, title: &str) -> DResult<()> {
+        let mut alerts = lock(&self.alerts);
+        let Some(at) = alerts.iter().position(|a| a == alert) else {
+            return Err(DesktopError::Failed(format!(
+                "alert {} changed since it was read; call list_alerts again",
+                alert.window_id
+            )));
+        };
+        let has_button = alerts.get(at).is_some_and(|a| a.buttons.iter().any(|b| b == title));
+        if !has_button {
+            return Err(DesktopError::TargetNotFound(format!("button {title:?}")));
+        }
+        alerts.remove(at);
+        drop(alerts);
+        self.push(Event::AlertPress { alert: alert.window_id.clone(), button: title.into() });
+        Ok(())
+    }
+
     fn restore_focus(&self, prior: &FocusSnapshot) -> DResult<bool> {
         self.restores.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(prior.clone());
         if self.restore_works {
@@ -865,5 +993,17 @@ impl Desktop for FakeDesktop {
                 Some(prior.clone());
         }
         Ok(self.restore_works)
+    }
+
+    /// The one display `capture(Display(_))` returns.
+    fn displays(&self) -> DResult<Vec<crate::displays::Display>> {
+        Ok(vec![crate::displays::Display {
+            id: "0".into(),
+            frame: Rect { x: 0.0, y: 0.0, width: 1000.0, height: 800.0 },
+            scale: self.scale,
+            main: true,
+            builtin: Some(false),
+            is_virtual: Some(true),
+        }])
     }
 }

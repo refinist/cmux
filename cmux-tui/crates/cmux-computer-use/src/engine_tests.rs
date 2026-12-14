@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::*;
 use crate::desktop::fake::{Event, FakeDesktop};
 use crate::policy::Mode;
+use crate::wire::TargetScope;
 
 struct Recorder(Mutex<Vec<CursorEvent>>);
 impl CursorSink for Recorder {
@@ -46,13 +47,14 @@ fn ctx(call: Option<&str>) -> CallContext {
         call_id: call.map(str::to_string),
         origin: OriginKind::Local,
         tag: None,
+        scope: None,
     }
 }
 
 fn engine(desktop: Arc<FakeDesktop>, config: PolicyConfig) -> Engine {
     let mut parts = EngineParts::new(desktop);
     instant_time(&mut parts);
-    parts.config = config;
+    parts.config = PolicyConfig { settle: SettleMode::Adaptive, ..config };
     instant_time(&mut parts);
     Engine::new(parts)
 }
@@ -75,6 +77,45 @@ fn click_maps_screenshot_pixels_to_desktop_points() {
 }
 
 #[test]
+fn a_scoped_call_cannot_discover_or_drive_outside_its_window() {
+    let d = Arc::new(FakeDesktop::standard());
+    let e = engine(d.clone(), PolicyConfig::default());
+    let scoped = CallContext {
+        scope: Some(TargetScope { app_id: "com.apple.Safari".into(), window_id: "1".into() }),
+        ..ctx(None)
+    };
+
+    let windows = e.call(&scoped, "list_windows", &json!({}));
+    assert_eq!(windows.body["windows"].as_array().unwrap().len(), 1);
+    assert_eq!(windows.body["windows"][0]["window_id"], "1");
+    let apps = e.call(&scoped, "list_apps", &json!({}));
+    assert_eq!(apps.body["apps"].as_array().unwrap().len(), 1);
+    assert_eq!(apps.body["apps"][0]["id"], "com.apple.Safari");
+
+    let outside = e.call(&scoped, "click", &json!({"window_id": "2", "element_id": "e1"}));
+    assert_eq!(outside.code.as_deref(), Some("target_not_found"));
+    let display = e.call(&scoped, "screenshot", &json!({}));
+    assert_eq!(display.code.as_deref(), Some("computer_use_remote_denied"));
+    let record = e.call(&scoped, "record", &json!({"seconds": 1}));
+    assert_eq!(record.code.as_deref(), Some("computer_use_remote_denied"));
+    assert!(d.events().is_empty());
+}
+
+#[test]
+fn a_scoped_window_must_still_belong_to_the_scoped_app() {
+    let e = engine(Arc::new(FakeDesktop::standard()), PolicyConfig::default());
+    let scoped = CallContext {
+        scope: Some(TargetScope {
+            app_id: "com.1password.1password".into(),
+            window_id: "1".into(),
+        }),
+        ..ctx(None)
+    };
+    let out = e.call(&scoped, "list_windows", &json!({}));
+    assert_eq!(out.code.as_deref(), Some("target_not_found"));
+}
+
+#[test]
 fn a_retried_call_id_does_not_click_twice() {
     let d = Arc::new(FakeDesktop::standard());
     let e = engine(d.clone(), PolicyConfig::default());
@@ -89,6 +130,50 @@ fn a_retried_call_id_does_not_click_twice() {
     assert_eq!(d.events().len(), 1);
     e.call(&ctx(Some("other")), "click", &args);
     assert_eq!(d.events().len(), 2);
+}
+
+#[test]
+fn a_damaged_finished_receipt_never_redispatches_input() {
+    let d = Arc::new(FakeDesktop::standard());
+    let e = engine(d.clone(), PolicyConfig::default());
+    let args = json!({"window_id": "1", "element_id": "e1"});
+    let call = ctx(Some("damaged"));
+    let first = e.call(&call, "click", &args);
+    assert!(!first.is_error, "{}", first.body);
+    e.sessions().remember("s1", "damaged", "invalid JSON".into());
+    let retry = e.call(&call, "click", &args);
+    assert_eq!(retry.code.as_deref(), Some("maybe_done"));
+    assert_eq!(d.events().len(), 1);
+}
+
+#[test]
+fn a_click_requires_a_written_start_record() {
+    let dir = std::env::temp_dir().join(format!("cu-engine-journal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = Arc::new(FakeDesktop::standard());
+    let mut parts = EngineParts::new(d.clone());
+    instant_time(&mut parts);
+    parts.state_dir = Some(dir.clone());
+    let e = Engine::new(parts);
+    let journal = dir.join("sessions");
+    std::fs::remove_dir_all(&journal).unwrap();
+    std::fs::write(&journal, b"blocked").unwrap();
+
+    let args = json!({"window_id": "1", "element_id": "e1"});
+    let call = ctx(Some("journal"));
+    let refused = e.call(&call, "click", &args);
+    assert_eq!(refused.code.as_deref(), Some("action_journal_unavailable"));
+    assert!(d.events().is_empty());
+
+    std::fs::remove_file(&journal).unwrap();
+    std::fs::create_dir(&journal).unwrap();
+    let first = e.call(&call, "click", &args);
+    assert!(!first.is_error, "{}", first.body);
+    let retry = e.call(&call, "click", &args);
+    assert!(!retry.is_error, "{}", retry.body);
+    assert_eq!(d.events().len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -173,7 +258,8 @@ fn takeover_never_holds_background_input_to_a_window_the_person_is_not_using() {
 
 struct Slept(Mutex<Vec<Duration>>);
 
-fn settling_engine(d: Arc<FakeDesktop>) -> (Engine, Arc<Slept>) {
+/// The default settings (no wait), sleeps recorded.
+fn default_settling_engine(d: Arc<FakeDesktop>) -> (Engine, Arc<Slept>) {
     let slept = Arc::new(Slept(Mutex::new(vec![])));
     let mut parts = EngineParts::new(d);
     let now = instant_time(&mut parts);
@@ -183,6 +269,15 @@ fn settling_engine(d: Arc<FakeDesktop>) -> (Engine, Arc<Slept>) {
         rec.0.lock().unwrap().push(t);
     });
     (Engine::new(parts), slept)
+}
+
+/// Sleeps recorded, with the adaptive settle the older tests were written for.
+fn settling_engine(d: Arc<FakeDesktop>) -> (Engine, Arc<Slept>) {
+    let (e, slept) = default_settling_engine(d);
+    let mut config = e.config();
+    config.settle = SettleMode::Adaptive;
+    e.set_config(config);
+    (e, slept)
 }
 
 #[test]
@@ -239,6 +334,43 @@ fn the_settle_wait_never_passes_the_ceiling() {
     assert_eq!(*d.captures.lock().unwrap(), 1 + 10);
 }
 
+/// Leo (ask-cdfac12eab): "why do we ever even wait for screen frames? we
+/// shouldnt bother most of the time i think". An app whose accessibility
+/// signals are watched and that sent none, with its window unchanged after
+/// the floor, returns at the floor after one capture: no frame-by-frame wait
+/// to the ceiling.
+#[test]
+fn a_silent_app_is_not_watched_frame_by_frame() {
+    let d = Arc::new(FakeDesktop::standard());
+    *d.signals.lock().unwrap() = Some(crate::desktop::Signals::default());
+    let (e, slept) = settling_engine(d.clone());
+    assert!(!e.call(&ctx(None), "screenshot", &json!({"window_id": "1"})).is_error);
+    let out = e.call(&ctx(None), "type_text", &json!({"window_id": "1", "text": "x"}));
+    let state = &out.body["state"];
+    assert_eq!(state["unchanged"], true, "{state}");
+    assert_eq!(state["waited_ms"], 120, "{state}");
+    assert_eq!(*d.captures.lock().unwrap(), 1 + 1);
+    assert_eq!(*slept.0.lock().unwrap(), vec![Duration::from_millis(120)]);
+}
+
+/// An app that signalled a change its window does not show yet is still
+/// watched until the change shows (within the ceiling), a signal it sent
+/// while the action ran included: the watch counts from before the action.
+#[test]
+fn a_signalled_change_is_waited_for_until_it_shows() {
+    let d = Arc::new(FakeDesktop::standard());
+    let (e, _) = settling_engine(d.clone());
+    assert!(!e.call(&ctx(None), "screenshot", &json!({"window_id": "1"})).is_error);
+    // One signal since the watch started (sent while the key went in); the
+    // app redraws on the third capture after the agent's screenshot.
+    *d.signals.lock().unwrap() =
+        Some(crate::desktop::Signals { in_window: 1, ..Default::default() });
+    *d.repaint_from.lock().unwrap() = Some((4, 77));
+    let out = e.call(&ctx(None), "press_key", &json!({"window_id": "1", "keys": "Return"}));
+    assert_eq!(out.body["state"]["unchanged"], false, "{}", out.body);
+    assert_eq!(*d.captures.lock().unwrap(), 1 + 3);
+}
+
 /// Bug 5 and the verified results: input the route only delivered, whose
 /// effect must show in the window (`shows`), after which nothing changed
 /// through a real settle wait (pixels, elements, windows of any process,
@@ -253,7 +385,7 @@ fn a_delivered_action_with_no_visible_change_says_so() {
     // Review of 02ca109 (7): no_effect needs a read-back that read the
     // target unchanged.
     *d.reads_back.lock().unwrap() = Some(false);
-    let (e, _) = settling_engine(d);
+    let (e, _) = settling_engine(d.clone());
     // The elements' baseline (a look at the tree), then the pixels'.
     assert!(!e.call(&ctx(None), "get_ui_tree", &json!({"window_id": "1"})).is_error);
     assert!(!e.call(&ctx(None), "screenshot", &json!({"window_id": "1"})).is_error);
@@ -263,9 +395,12 @@ fn a_delivered_action_with_no_visible_change_says_so() {
     assert_eq!(out.body["state"]["unchanged"], true);
     assert_eq!(out.body["outcome"], "no_effect", "{}", out.body);
     assert_eq!(out.body["evidence"], "no_visible_change", "{}", out.body);
+    assert_eq!(*d.responsive_reads.lock().unwrap(), 1);
     assert!(out.body.get("shows").is_none(), "{}", out.body);
     let note = out.body["note"].as_str().unwrap();
-    assert!(note.contains("no visible change within 1000 ms"), "{}", out.body);
+    // The app signalled nothing and its window held at the first look: the
+    // settle ends there (ask-cdfac12eab), not at the 1 s ceiling.
+    assert!(note.contains("no visible change within 120 ms"), "{}", out.body);
     assert!(note.contains("take a screenshot before retrying"), "{}", out.body);
 }
 
@@ -320,10 +455,12 @@ fn a_signal_or_a_copy_outside_the_pixels_is_not_no_effect() {
         }
         *d.signals.lock().unwrap() = Some(signals);
         *d.copies_on_input.lock().unwrap() = copy;
-        let (e, _) = settling_engine(d);
+        let (e, _) = settling_engine(d.clone());
         assert!(!e.call(&ctx(None), "screenshot", &json!({"window_id": "1"})).is_error);
         let out = e.call(&ctx(None), "press_key", &json!({"window_id": "1", "keys": "cmd+c"}));
         assert_eq!(out.body["outcome"], "uncertain", "{}", out.body);
+        // The verdict already has positive evidence of a change.
+        assert_eq!(*d.responsive_reads.lock().unwrap(), 0);
         let reason = out.body["outcome_reason"].as_str().unwrap();
         if copy {
             assert!(reason.contains("pasteboard"), "{reason}");
@@ -339,7 +476,7 @@ fn a_signal_or_a_copy_outside_the_pixels_is_not_no_effect() {
 fn a_read_back_is_confirmed() {
     let d = Arc::new(FakeDesktop::standard());
     *d.signals.lock().unwrap() = Some(crate::desktop::Signals::default());
-    let (e, _) = settling_engine(d);
+    let (e, _) = settling_engine(d.clone());
     let out = e.call(
         &ctx(None),
         "set_value",
@@ -347,6 +484,7 @@ fn a_read_back_is_confirmed() {
     );
     assert!(!out.is_error, "{}", out.body);
     assert_eq!(out.body["outcome"], "confirmed", "{}", out.body);
+    assert_eq!(*d.responsive_reads.lock().unwrap(), 0);
 }
 
 /// Typed keys land after they are posted: the route's read-back, done
@@ -598,7 +736,7 @@ fn a_stalled_app_is_never_no_effect() {
     *d.shows.lock().unwrap() = Some("text".into());
     *d.signals.lock().unwrap() = Some(crate::desktop::Signals::default());
     *d.responsive.lock().unwrap() = Some(false);
-    let (e, _) = settling_engine(d);
+    let (e, _) = settling_engine(d.clone());
     assert!(!e.call(&ctx(None), "get_ui_tree", &json!({"window_id": "1"})).is_error);
     assert!(!e.call(&ctx(None), "screenshot", &json!({"window_id": "1"})).is_error);
     let out = e.call(&ctx(None), "click", &json!({"window_id": "1", "x": 10, "y": 100}));
@@ -608,6 +746,7 @@ fn a_stalled_app_is_never_no_effect() {
         "{}",
         out.body
     );
+    assert_eq!(*d.responsive_reads.lock().unwrap(), 1);
 }
 
 /// Review of b4236e6 (12): a retried call id returns the result without the
@@ -777,6 +916,31 @@ fn observe_false_skips_the_state() {
     assert_eq!(*d.captures.lock().unwrap(), 0);
 }
 
+/// An action that opts out of observation needs neither an overlapping-window
+/// baseline nor a post-action overlap comparison. Observed actions still
+/// report windows opening over their target.
+#[test]
+fn only_observed_actions_snapshot_overlapping_windows() {
+    for mode in ["openai", "adaptive", "anthropic"] {
+        for observe in [true, false] {
+            let d = Arc::new(FakeDesktop::standard());
+            let (e, _) = default_settling_engine(d.clone());
+            let out = e.call(
+                &ctx(None),
+                "click",
+                &json!({
+                    "window_id": "1", "element_id": "e1",
+                    "settle": mode, "observe": observe
+                }),
+            );
+            assert!(!out.is_error, "{mode}, observe={observe}: {}", out.body);
+            assert_eq!(d.events().len(), 1);
+            assert_eq!(out.body.get("state").is_some(), observe);
+            assert_eq!(*d.overlap_reads.lock().unwrap(), if observe { 2 } else { 0 });
+        }
+    }
+}
+
 #[test]
 fn unchanged_screenshot_has_no_image() {
     let d = Arc::new(FakeDesktop::standard());
@@ -870,6 +1034,21 @@ fn launch_checks_what_would_really_start_not_the_agents_words() {
 }
 
 #[test]
+fn launch_answers_with_the_apps_windows_so_no_list_turn_follows() {
+    let e = engine(Arc::new(FakeDesktop::standard()), PolicyConfig::default());
+    // Already open (the task's setup started it): its window comes back to act on.
+    let out = e.call(&ctx(None), "launch_app", &json!({"app_id": "com.apple.Safari"}));
+    assert!(!out.is_error, "{:?}", out.body);
+    let windows = out.body["windows"].as_array().expect("windows");
+    assert_eq!(windows.len(), 1, "only Safari's: {windows:?}");
+    assert_eq!(windows[0]["window_id"], "1");
+    assert_eq!(windows[0]["app_name"], "Safari");
+    // A cold start whose window has not mapped yet answers an empty list.
+    let out = e.call(&ctx(None), "launch_app", &json!({"app_id": "com.example.New"}));
+    assert_eq!(out.body["windows"], json!([]));
+}
+
+#[test]
 fn never_apps_are_painted_out_and_marked_in_listings() {
     let d = Arc::new(FakeDesktop::standard());
     let config = PolicyConfig { denied_apps: vec![], ..PolicyConfig::default() };
@@ -892,7 +1071,7 @@ fn a_call_cut_off_by_a_restart_is_not_run_again() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     // The first worker recorded the click as started, then stopped.
-    Sessions::open(Some(&dir)).begin("s1", "cut");
+    Sessions::open(Some(&dir)).begin("s1", "cut").unwrap();
     let d = Arc::new(FakeDesktop::standard());
     let mut parts = EngineParts::new(d.clone());
     instant_time(&mut parts);
@@ -1045,6 +1224,47 @@ fn pointer_input_waits_while_the_persons_pointer_is_over_the_window() {
 }
 
 #[test]
+fn pointer_input_to_a_window_covered_at_the_persons_pointer_does_not_wait() {
+    // Leo, 2026-11-29: "it's weird that computer use couldnt work in the
+    // background". His pointer sat over the app he worked in, which covered
+    // the browser the agent clicked; the browser's frame held the pointer, so
+    // the click waited 15 s and was refused person_in_control.
+    let d = Arc::new(FakeDesktop::standard());
+    // Inside Safari's frame (window 1), but 1Password (window 2) is in front there.
+    *d.pointer.lock().unwrap() = Some(Point { x: 300.0, y: 300.0 });
+    let mut parts = EngineParts::new(d.clone());
+    parts.takeover = Arc::new(Busy);
+    instant_time(&mut parts);
+    let e = Engine::new(parts);
+    for (tool, args) in [
+        ("scroll", json!({"window_id": "1", "dy": 3})),
+        ("click", json!({"window_id": "1", "x": 300, "y": 300})),
+    ] {
+        let out = e.call(&ctx(None), tool, &args);
+        assert_ne!(out.code.as_deref(), Some("person_in_control"), "{tool}: {:?}", out.body);
+        assert!(!out.is_error, "{tool}: {:?}", out.body);
+    }
+    // Once nothing covers Safari at the pointer, it waits again.
+    *d.pointer.lock().unwrap() = Some(Point { x: 150.0, y: 150.0 });
+    let out = e.call(&ctx(None), "scroll", &json!({"window_id": "1", "dy": 3}));
+    assert_eq!(out.code.as_deref(), Some("person_in_control"));
+}
+
+#[test]
+fn the_pointer_is_over_the_front_window_at_it() {
+    let d = FakeDesktop::standard();
+    let safari = d.windows.iter().find(|w| w.id == "1").unwrap().clone();
+    let onepassword = d.windows.iter().find(|w| w.id == "2").unwrap().clone();
+    assert!(!d.pointer_over(&safari), "no pointer known");
+    *d.pointer.lock().unwrap() = Some(Point { x: 150.0, y: 150.0 });
+    assert!(d.pointer_over(&safari));
+    assert!(!d.pointer_over(&onepassword), "outside its frame");
+    *d.pointer.lock().unwrap() = Some(Point { x: 300.0, y: 300.0 });
+    assert!(!d.pointer_over(&safari), "covered by 1Password there");
+    assert!(d.pointer_over(&onepassword));
+}
+
+#[test]
 fn the_state_is_withheld_when_the_app_is_denied_during_the_wait() {
     let d = Arc::new(FakeDesktop::standard());
     let mut parts = EngineParts::new(d.clone());
@@ -1058,6 +1278,7 @@ fn the_state_is_withheld_when_the_app_is_denied_during_the_wait() {
             e.set_config(c);
         }
     });
+    parts.config.settle = SettleMode::Adaptive;
     parts.clock = Arc::new(|| Duration::ZERO);
     let e = Arc::new(Engine::new(parts));
     engine.set(Arc::downgrade(&e)).ok();
@@ -1390,4 +1611,155 @@ fn request_permission_obeys_the_mode_and_never_comes_from_another_machine() {
         on.call(&remote, "request_permission", &args).code.as_deref(),
         Some("remote_not_allowed")
     );
+}
+
+/// Leo, 2026-11-20: "why do we ever even wait for screen frames? we shouldnt
+/// bother most of the time i think". An acting call with default options
+/// chooses the capture-at-once mode: no floor, no ceiling, one capture.
+#[test]
+fn a_default_acting_call_does_not_wait_for_the_screen() {
+    let d = Arc::new(FakeDesktop::standard());
+    let (e, slept) = default_settling_engine(d);
+    assert_eq!(PolicyConfig::default().settle, SettleMode::Openai);
+    let out = e.call(&ctx(None), "click", &json!({"window_id": "1", "element_id": "e1"}));
+    assert!(!out.is_error, "{:?}", out.body);
+    assert_eq!(out.body["state"]["settle"], "openai");
+    assert!(slept.0.lock().unwrap().is_empty(), "no floor, no step");
+    // An action that changes nothing no longer pays the 1 s ceiling either.
+    let out = e.call(&ctx(None), "type_text", &json!({"window_id": "1", "text": "x"}));
+    assert_eq!(out.body["state"]["settle"], "openai");
+    assert!(slept.0.lock().unwrap().is_empty());
+    // Adaptive stays one argument away.
+    let out = e.call(
+        &ctx(None),
+        "click",
+        &json!({"window_id": "1", "element_id": "e1", "settle": "adaptive"}),
+    );
+    assert_eq!(out.body["state"]["settle"], "adaptive");
+    assert!(!slept.0.lock().unwrap().is_empty());
+}
+
+/// The batch's own state at its end is no second settle after the last
+/// step's: each acting step settles once (adaptive, asked for), then the
+/// final state is captured at once.
+#[test]
+fn a_batch_does_no_final_duplicate_settle() {
+    let d = Arc::new(FakeDesktop::standard());
+    let (e, slept) = settling_engine(d);
+    let out = e.call(
+        &ctx(Some("b1")),
+        "batch",
+        &json!({"window_id": "1", "settle": "adaptive", "actions": [
+            {"action": "click", "element_id": "e1"},
+            {"action": "press_key", "keys": "Return"}
+        ]}),
+    );
+    assert!(!out.is_error, "{:?}", out.body);
+    assert_eq!(out.body["state"]["settle"], "openai", "{}", out.body["state"]);
+    // Each of the two steps floors once; the end adds nothing.
+    let floors =
+        slept.0.lock().unwrap().iter().filter(|d| **d == Duration::from_millis(120)).count();
+    assert_eq!(floors, 2);
+}
+
+/// A step settles only when its outcome needs it: `require` confirmed or
+/// not_no_effect read the window and the app after a real settle.
+#[test]
+fn a_batch_step_settles_only_when_its_outcome_is_required() {
+    let d = Arc::new(FakeDesktop::standard());
+    let (e, slept) = default_settling_engine(d);
+    let out = e.call(
+        &ctx(Some("b1")),
+        "batch",
+        &json!({"window_id": "1", "actions": [
+            {"action": "click", "element_id": "e1"},
+            {"action": "press_key", "keys": "Return"}
+        ]}),
+    );
+    assert!(!out.is_error, "{:?}", out.body);
+    assert!(slept.0.lock().unwrap().is_empty(), "nothing asked for a settle");
+    let out = e.call(
+        &ctx(Some("b2")),
+        "batch",
+        &json!({"window_id": "1", "actions": [
+            {"action": "click", "element_id": "e1"},
+            {"action": "press_key", "keys": "Return", "require": "not_no_effect"}
+        ]}),
+    );
+    assert!(out.body.get("results").is_some(), "{:?}", out.body);
+    assert_eq!(slept.0.lock().unwrap().first(), Some(&Duration::from_millis(120)));
+}
+
+/// A batch's `settle: "anthropic"` (on the call or a step) keeps the
+/// reference mode's fixed delay on every step, not the default's no wait.
+#[test]
+fn a_batch_step_keeps_an_asked_for_anthropic_settle() {
+    let d = Arc::new(FakeDesktop::standard());
+    let (e, slept) = default_settling_engine(d);
+    let out = e.call(
+        &ctx(Some("b1")),
+        "batch",
+        &json!({"window_id": "1", "settle": "anthropic", "actions": [
+            {"action": "click", "element_id": "e1"},
+            {"action": "press_key", "keys": "Return"}
+        ]}),
+    );
+    assert!(!out.is_error, "{:?}", out.body);
+    let delays =
+        slept.0.lock().unwrap().iter().filter(|d| **d == ANTHROPIC_SCREENSHOT_DELAY).count();
+    // One a step, and the batch's end state keeps the reference delay too.
+    assert_eq!(delays, 3, "{:?}", slept.0.lock().unwrap());
+    slept.0.lock().unwrap().clear();
+    let out = e.call(
+        &ctx(Some("b2")),
+        "batch",
+        &json!({"window_id": "1", "actions": [
+            {"action": "click", "element_id": "e1", "settle": "anthropic"},
+            {"action": "press_key", "keys": "Return"}
+        ]}),
+    );
+    assert!(!out.is_error, "{:?}", out.body);
+    assert_eq!(*slept.0.lock().unwrap(), vec![ANTHROPIC_SCREENSHOT_DELAY]);
+}
+
+/// Before/after for the default acting call, one harness: 50 calls on the
+/// fake desktop with a virtual clock (time moves only when the engine
+/// sleeps), a no-op action (nothing repaints: the old path pays the 1 s
+/// ceiling) and an action whose window repaints on its third capture. Run
+/// with `--nocapture` for the numbers.
+#[test]
+#[ignore = "bench, about a minute: run with --ignored --nocapture"]
+fn default_acting_calls_wait_no_virtual_time() {
+    fn pct(v: &mut [u64], p: usize) -> u64 {
+        v.sort_unstable();
+        v[(v.len() * p / 100).min(v.len() - 1)]
+    }
+    for (label, repaint) in [("no-op action", false), ("repaints on 3rd capture", true)] {
+        let mut rows = vec![];
+        for (name, mode) in
+            [("before (adaptive)", SettleMode::Adaptive), ("after (default)", SettleMode::Openai)]
+        {
+            let mut waited = vec![];
+            for _ in 0..50 {
+                let d = Arc::new(FakeDesktop::standard());
+                let (e, _) = default_settling_engine(d.clone());
+                let mut config = e.config();
+                config.settle = mode;
+                e.set_config(config);
+                assert!(!e.call(&ctx(None), "screenshot", &json!({"window_id": "1"})).is_error);
+                if repaint {
+                    let seen = *d.captures.lock().unwrap();
+                    *d.repaint_from.lock().unwrap() = Some((seen + 3, 77));
+                }
+                let out =
+                    e.call(&ctx(None), "click", &json!({"window_id": "1", "element_id": "e1"}));
+                waited.push(out.body["state"]["waited_ms"].as_u64().unwrap());
+            }
+            let (p50, p95) = (pct(&mut waited.clone(), 50), pct(&mut waited, 95));
+            println!("BENCH {label} {name}: n=50 p50={p50} ms p95={p95} ms (virtual)");
+            rows.push(p95);
+        }
+        assert_eq!(rows[1], 0, "the default no longer waits");
+        assert!(rows[0] >= 120);
+    }
 }

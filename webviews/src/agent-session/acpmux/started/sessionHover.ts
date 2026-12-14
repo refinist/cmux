@@ -113,9 +113,13 @@ export class SessionHoverStore {
   /// Each listed chat by its agent link key (``agentLinkKey``), built with the cards: a pasted
   /// agent link finds its chat in one lookup however many chats are listed.
   private agents = new Map<string, string>();
+  /// Agent link keys shared by two or more listed chats: only these need a fallback scan on remove.
+  private sharedAgents = new Set<string>();
   /// Each listed chat by its harness's own session id alone: a cmux.com agent link may name the
   /// session with no harness (`?session=`), which is that id, never an acpmux one.
   private agentSessions = new Map<string, string>();
+  /// Harness session ids shared by two or more listed chats: only these need a fallback scan on remove.
+  private sharedAgentSessions = new Set<string>();
   /// The machine each chat on another machine runs on, as the session list names it.
   private hosts = new Map<string, string>();
   /// The entry each card was made from: the pane keeps an unchanged session's entry object
@@ -135,21 +139,35 @@ export class SessionHoverStore {
 
   /// Replaces the cards with `sessions`'; a card whose content did not change keeps its object.
   set(sessions: readonly AcpmuxSessionEntry[]): void {
+    if (this.released) {
+      this.dirty ||= sessions !== this.pending;
+      this.pending = sessions;
+      return;
+    }
     const last = this.last;
     this.last = sessions;
     if (this.patch(sessions, replacedSince(last, sessions))) return;
+    if (last && this.append(last, sessions)) return;
+    if (last && this.remove(last, sessions)) return;
     const infos = new Map<string, SessionHoverInfo>();
     const keys = new Map<string, string>();
     const agents = new Map<string, string>();
+    const sharedAgents = new Set<string>();
     const agentSessions = new Map<string, string>();
+    const sharedAgentSessions = new Set<string>();
     const hosts = new Map<string, string>();
     const from = new Map<string, AcpmuxSessionEntry>();
     let changed = false;
     for (const entry of sessions) {
       const agent = entry.harness && entry.agentSessionId ? agentLinkKey(entry.harness, entry.agentSessionId) : "";
-      if (agent && !agents.has(agent)) agents.set(agent, entry.sessionId);
-      if (entry.agentSessionId && !agentSessions.has(entry.agentSessionId))
-        agentSessions.set(entry.agentSessionId, entry.sessionId);
+      if (agent) {
+        if (!agents.has(agent)) agents.set(agent, entry.sessionId);
+        else sharedAgents.add(agent);
+      }
+      if (entry.agentSessionId) {
+        if (!agentSessions.has(entry.agentSessionId)) agentSessions.set(entry.agentSessionId, entry.sessionId);
+        else sharedAgentSessions.add(entry.agentSessionId);
+      }
       // This Mac's chats name no machine: only another machine's chat says where it runs.
       const host = cloudHost(entry);
       if (host) hosts.set(entry.sessionId, host);
@@ -175,12 +193,14 @@ export class SessionHoverStore {
     this.infos = infos;
     this.keys = keys;
     this.agents = agents;
+    this.sharedAgents = sharedAgents;
     this.agentSessions = agentSessions;
+    this.sharedAgentSessions = sharedAgentSessions;
     this.hosts = hosts;
     this.from = from;
     this.count = sessions.length;
     this.order = sessions.map((entry) => entry.sessionId);
-    if (changed) for (const listener of this.listeners) listener();
+    if (changed) this.notify();
   }
 
   /// The same sessions as last time, some of them changed: only the changed ones' cards are made
@@ -219,26 +239,193 @@ export class SessionHoverStore {
       this.keys.set(id, key);
       notify = true;
     }
-    if (notify) for (const listener of this.listeners) listener();
+    if (notify) this.notify();
+    return true;
+  }
+
+  /// The page is hidden: the cards and link indexes go, the list they are made from stays (the
+  /// pane's snapshot holds it). A hidden chat keeps its data and nothing derived from it, so 100 open
+  /// chats do not each hold a card per listed chat (hq#21290). Lists set while released wait for
+  /// ``restore``; a read while released makes the cards again first, telling no one.
+  release(): void {
+    if (this.released) return;
+    this.pending = this.last;
+    this.released = true;
+    this.infos = new Map();
+    this.keys = new Map();
+    this.agents = new Map();
+    this.sharedAgents = new Set();
+    this.agentSessions = new Map();
+    this.sharedAgentSessions = new Set();
+    this.hosts = new Map();
+    this.from = new Map();
+    this.last = undefined;
+    this.count = -1;
+    this.order = [];
+  }
+
+  /// The page shows again: the cards are made from the latest list, and readers are told when a list
+  /// came while it was hidden.
+  restore(): void {
+    if (!this.released) return;
+    const dirty = this.dirty;
+    this.rebuild();
+    if (dirty) this.notify();
+  }
+
+  private released = false;
+  /// A list set while released (``dirty``), or the last one before it.
+  private pending: readonly AcpmuxSessionEntry[] | undefined;
+  private dirty = false;
+  private quiet = false;
+
+  private rebuild(): void {
+    if (!this.released) return;
+    this.released = false;
+    this.dirty = false;
+    const pending = this.pending;
+    this.pending = undefined;
+    if (!pending) return;
+    this.quiet = true;
+    try {
+      this.set(pending);
+    } finally {
+      this.quiet = false;
+    }
+  }
+
+  private notify(): void {
+    if (this.quiet) return;
+    for (const listener of this.listeners) listener();
+  }
+
+  /// `last` with chats listed after it (a new chat, a sub-agent started): only the new chats' cards are
+  /// made, and the agent-link indexes, which take the first chat that matches, keep every earlier one.
+  /// O(list) identity checks and O(new) reads, where `set` would read the whole list again. False
+  /// (nothing done) when the earlier entries are not the same objects in the same places, or a new
+  /// chat is one already listed.
+  private append(last: readonly AcpmuxSessionEntry[], sessions: readonly AcpmuxSessionEntry[]): boolean {
+    if (sessions.length <= last.length || last.length !== this.count || this.count !== this.from.size) return false;
+    for (let at = 0; at < last.length; at++) if (sessions[at] !== last[at]) return false;
+    const added = sessions.slice(last.length);
+    const seen = new Set<string>();
+    for (const entry of added) {
+      if (this.from.has(entry.sessionId) || seen.has(entry.sessionId)) return false;
+      seen.add(entry.sessionId);
+    }
+    for (const entry of added) {
+      const id = entry.sessionId;
+      const agent = entry.harness && entry.agentSessionId ? agentLinkKey(entry.harness, entry.agentSessionId) : "";
+      if (agent) {
+        if (!this.agents.has(agent)) this.agents.set(agent, id);
+        else this.sharedAgents.add(agent);
+      }
+      if (entry.agentSessionId) {
+        if (!this.agentSessions.has(entry.agentSessionId)) this.agentSessions.set(entry.agentSessionId, id);
+        else this.sharedAgentSessions.add(entry.agentSessionId);
+      }
+      const host = cloudHost(entry);
+      if (host) this.hosts.set(id, host);
+      const info = hoverInfo(entry);
+      this.from.set(id, entry);
+      this.infos.set(id, info);
+      this.keys.set(id, `${JSON.stringify(info)}\u0000${agent}\u0000${host ?? ""}`);
+      this.order.push(id);
+    }
+    this.count = sessions.length;
+    this.notify();
+    return true;
+  }
+
+  /// `last` with one or more chats gone (a chat deleted or purged from the list): only the removed
+  /// chats leave the maps, and every kept chat keeps its card, key and map slot unread. O(list)
+  /// identity checks and O(removed) deletes, where `set` would allocate and refill six maps over the
+  /// whole list. False (nothing done) when any remaining entry is not the same object in the same
+  /// relative order.
+  private remove(last: readonly AcpmuxSessionEntry[], sessions: readonly AcpmuxSessionEntry[]): boolean {
+    if (sessions.length >= last.length || last.length !== this.count || this.count !== this.from.size) return false;
+    let kept = 0;
+    const removed: AcpmuxSessionEntry[] = [];
+    for (let at = 0; at < last.length; at += 1) {
+      const entry = last[at]!;
+      if (kept < sessions.length && sessions[kept] === entry) kept += 1;
+      else removed.push(entry);
+    }
+    if (kept !== sessions.length) return false;
+    let missingAgents: Set<string> | undefined;
+    let missingAgentSessions: Set<string> | undefined;
+    for (const entry of removed) {
+      const id = entry.sessionId;
+      this.from.delete(id);
+      this.infos.delete(id);
+      this.keys.delete(id);
+      this.hosts.delete(id);
+      if (entry.harness && entry.agentSessionId) {
+        const agent = agentLinkKey(entry.harness, entry.agentSessionId);
+        if (this.agents.get(agent) === id) {
+          this.agents.delete(agent);
+          if (this.sharedAgents.has(agent)) (missingAgents ??= new Set()).add(agent);
+        }
+      }
+      if (entry.agentSessionId && this.agentSessions.get(entry.agentSessionId) === id) {
+        this.agentSessions.delete(entry.agentSessionId);
+        if (this.sharedAgentSessions.has(entry.agentSessionId))
+          (missingAgentSessions ??= new Set()).add(entry.agentSessionId);
+      }
+    }
+    // A removed chat may have been the first owner of a shared harness session id: restore the first
+    // remaining chat that matches, preserving `set`'s first-in-list rule.
+    if (missingAgents || missingAgentSessions) {
+      for (let at = 0; at < sessions.length; at += 1) {
+        const entry = sessions[at]!;
+        if (missingAgents && entry.harness && entry.agentSessionId) {
+          const agent = agentLinkKey(entry.harness, entry.agentSessionId);
+          if (missingAgents.has(agent)) {
+            this.agents.set(agent, entry.sessionId);
+            missingAgents.delete(agent);
+          }
+        }
+        if (missingAgentSessions && entry.agentSessionId && missingAgentSessions.has(entry.agentSessionId)) {
+          this.agentSessions.set(entry.agentSessionId, entry.sessionId);
+          missingAgentSessions.delete(entry.agentSessionId);
+        }
+        if ((missingAgents?.size ?? 0) === 0 && (missingAgentSessions?.size ?? 0) === 0) break;
+      }
+    }
+    const order: string[] = [];
+    for (let at = 0; at < sessions.length; at += 1) order.push(sessions[at]!.sessionId);
+    this.order = order;
+    this.count = sessions.length;
+    this.notify();
     return true;
   }
 
   get(sessionId: string): SessionHoverInfo | undefined {
+    this.rebuild();
     return this.infos.get(sessionId);
   }
 
   /// The listed chat an agent link names (``agentLinkKey``), or undefined.
   byAgent(harness: string, agentSessionId: string): string | undefined {
+    this.rebuild();
     return this.agents.get(agentLinkKey(harness, agentSessionId));
   }
 
   /// The listed chat whose harness's own session id is `agentSessionId`, whatever its harness.
   byAgentSession(agentSessionId: string): string | undefined {
+    this.rebuild();
     return this.agentSessions.get(agentSessionId);
+  }
+
+  /// The harness listed chat `sessionId` runs (`claude`, `codex`), as the session list names it.
+  harness(sessionId: string): string | undefined {
+    this.rebuild();
+    return this.from.get(sessionId)?.harness || undefined;
   }
 
   /// The machine chat `sessionId` runs on, as the session list names it.
   host(sessionId: string): string | undefined {
+    this.rebuild();
     return this.hosts.get(sessionId);
   }
 

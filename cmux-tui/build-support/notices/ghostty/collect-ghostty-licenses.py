@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -43,7 +44,7 @@ MAX_LICENSE_BYTES = 2 * 1024 * 1024
 # also changes this script, which keys the Ghostty helper caches.
 PINNED_LICENSES = Path(__file__).resolve().parent / "pinned-licenses"
 PINNED_MANIFEST_SHA256 = (
-    "574b17e813cfe8e43628de27e4ab9a6f7219badbae33fda4a60c7a057b2adb09"
+    "a2cb041d5712fee5eaf8f6d6408edaebbac56584d8b11fe8b0643592d99eaa43"
 )
 
 
@@ -110,16 +111,25 @@ def digest(path: Path) -> str:
     return value.hexdigest()
 
 
+def _raise_walk_error(error: OSError) -> None:
+    raise error
+
+
 def license_files(root: Path) -> list[Path]:
+    # Most package files are source files, not licenses. Filter their names
+    # before allocating Path objects, and never descend into excluded .git
+    # directories. Keep rglob's non-recursion into directory symlinks, the
+    # regular-file and byte-limit checks, and deterministic relative ordering.
+    if ".git" in root.parts or not root.is_dir():
+        return []
     result: list[Path] = []
-    for path in root.rglob("*"):
-        if (
-            path.is_file()
-            and ".git" not in path.parts
-            and LICENSE_NAME.match(path.name)
-            and path.stat().st_size <= MAX_LICENSE_BYTES
-        ):
-            result.append(path)
+    for directory, dirs, files in os.walk(root, onerror=_raise_walk_error):
+        dirs[:] = [name for name in dirs if name != ".git"]
+        for name in files:
+            if LICENSE_NAME.match(name):
+                path = Path(directory) / name
+                if path.is_file() and path.stat().st_size <= MAX_LICENSE_BYTES:
+                    result.append(path)
     return sorted(result, key=lambda value: value.relative_to(root).as_posix())
 
 

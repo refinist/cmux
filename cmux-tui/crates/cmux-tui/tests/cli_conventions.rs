@@ -53,7 +53,6 @@ const EXEMPT: &[(&str, Check, &str)] = &[
     ("chat", Check::BogusWord, "every word after `chat` is the prompt"),
     ("run", Check::BogusWord, "the word after `run` is the script file to run"),
     ("open", Check::BogusWord, "the word after `open` is the file or URL to open"),
-    ("coderouter", Check::BogusWord, "every word goes to the bundled CodeRouter CLI"),
     ("notify", Check::BogusWord, "notify takes flags only; covered by the flag probe"),
     ("agents", Check::HumanNotJson, "agent-facing: prints JSON without --json by design"),
     ("setup", Check::HumanNotJson, "agent-facing: prints JSON without --json by design"),
@@ -190,6 +189,46 @@ fn names_fix(line: &str) -> bool {
         || line.contains("usage:")
         || line.contains("Usage:")
         || line.contains("--app-socket")
+}
+
+#[test]
+fn unknown_help_topics_suggest_visible_scope_names() {
+    let cli = Cli::new();
+    for (typo, expected) in [
+        ("comptuer-use", "computer-use"),
+        ("customzie", "customize"),
+        ("workfow", "workflow"),
+        ("wrkspace", "workspace"),
+    ] {
+        let out = cli.run(&["--json", "help", typo]);
+        let stderr = last_line(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{typo}: {stderr}");
+        assert!(out.stdout.is_empty(), "{typo}: help unexpectedly ran");
+        let value: Value = serde_json::from_str(&stderr).unwrap();
+        assert_eq!(value["code"], "usage.invalid", "{typo}: {stderr}");
+        assert!(
+            value["message"].as_str().is_some_and(|message| message.contains(&format!("`{expected}`"))),
+            "{typo}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn prefix_help_matches_suffix_help_for_resource_verbs() {
+    let cli = Cli::new();
+    for words in [
+        &["daemon", "stats"][..],
+        &["workspace", "rename"][..],
+        &["tab", "current", "rename"][..],
+    ] {
+        let prefix: Vec<&str> = std::iter::once("help").chain(words.iter().copied()).collect();
+        let suffix: Vec<&str> = words.iter().copied().chain(std::iter::once("--help")).collect();
+        let a = cli.run(&prefix);
+        let b = cli.run(&suffix);
+        assert!(a.status.success() && b.status.success(), "{words:?}: {:?} {:?}", a.status, b.status);
+        assert!(!a.stdout.is_empty(), "{words:?}");
+        assert_eq!(a.stdout, b.stdout, "{words:?}");
+    }
 }
 
 #[test]
@@ -511,6 +550,19 @@ fn completion_lists_every_scope() {
         assert!(
             verbs.lines().any(|line| line == verb),
             "`cmux {scope} <Tab>` lacks `{verb}`: {verbs}"
+        );
+    }
+    for (args, expected) in [
+        (&["__complete", "--", "workspace", "--json", "li"][..], "list"),
+        (&["__complete", "--", "--json", "workspace", "li"][..], "list"),
+        (&["__complete", "--", "help", "work"][..], "workspace"),
+        (&["__complete", "--", "help", "star"][..], "start"),
+    ] {
+        let out = cli.run(args);
+        assert!(
+            out.status.success() && text(&out.stdout).lines().any(|line| line == expected),
+            "cmux {args:?}: expected {expected}, got {}",
+            text(&out.stdout)
         );
     }
     for shell in ["zsh", "bash", "fish"] {

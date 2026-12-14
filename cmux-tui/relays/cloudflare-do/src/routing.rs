@@ -1,7 +1,13 @@
 use cmux_remote_protocol::{RelayPermission, RelayRole, RelayTicketClaims};
-use worker::{Date, Env, Method, Request, Response, Result};
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use worker::{Date, Env, Headers, Method, Request, Response, Result};
 
 use crate::auth::{DEFAULT_TICKET_ISSUER, MAX_TICKET_BYTES, verify_ticket_claims};
+use crate::placement::{
+    HOME_HEADER, HOME_PATH, REGION_HEADER, hint_of, home_from_lookup, is_region, slot_object_name,
+};
 use crate::wire::{valid_circuit_id, valid_opaque_identifier, websocket_upgrade};
 
 const MAX_SLOT_ID_BYTES: usize = 128;
@@ -30,6 +36,10 @@ pub(crate) async fn route(request: Request, env: Env) -> Result<Response> {
     if request.method() != Method::Get {
         return Response::error("Method not allowed", 405);
     }
+    // Staging only: the far-viewer placement probe, unauthenticated and bounded (`crate::diag`).
+    if path == crate::diag::PROBE_ROUTE && crate::diag::enabled(&env) {
+        return crate::diag::probe(&request, &env).await;
+    }
     if !websocket_upgrade(&request)? {
         return Response::error("WebSocket upgrade required", 426);
     }
@@ -48,22 +58,120 @@ pub(crate) async fn route(request: Request, env: Env) -> Result<Response> {
         _ => return Response::error("Not found", 404),
     };
 
-    if !authorized_at_edge(&request, &env, admission)? {
+    let Some(claims) = authorized_at_edge(&request, &env, admission)? else {
         return Response::error("Unauthorized", 401);
-    }
+    };
 
     match admission {
         AdmissionRoute::DaemonControl { slot } | AdmissionRoute::ClientControl { slot } => {
+            // The caller's place (the viewer's on a connect, the daemon's on a control socket) goes to the
+            // slot beside the request, never from the caller: what it sent is dropped.
+            // The runtime's request is immutable (`headers_mut` on it is an error, a 500 on every Register and
+            // Connect: cmux#54175 on staging 11-25 22:06Z); the slot gets a mutable copy.
+            let caller = hint_of(&request);
+            // The slot lives where its daemon registered from (`crate::placement`), whoever reached
+            // it first: a daemon socket records its edge's region, and every socket goes to the
+            // object placed there.
+            let daemon = match admission {
+                AdmissionRoute::DaemonControl { .. } => caller,
+                _ => None,
+            };
+            let home = match slot_home(&env, slot, daemon).await {
+                Ok(home) => home,
+                Err(error) => {
+                    worker::console_error!("slot home lookup failed: {error}");
+                    let headers = Headers::new();
+                    headers.set("Retry-After", "1")?;
+                    return Ok(Response::error("Slot home unavailable", 503)?.with_headers(headers));
+                }
+            };
+            let mut request = request.clone_mut()?;
+            let headers = request.headers_mut()?;
+            headers.delete(REGION_HEADER)?;
+            headers.delete(HOME_HEADER)?;
+            if let Some(region) = caller {
+                headers.set(REGION_HEADER, region)?;
+            }
+            if let Some(home) = home {
+                headers.set(HOME_HEADER, home)?;
+            }
             let namespace = env.durable_object("RELAY_SLOTS")?;
-            let stub = namespace.id_from_name(slot)?.get_stub()?;
+            let id = namespace.id_from_name(&slot_object_name(slot, home))?;
+            let stub = match (home, admission, caller) {
+                (Some(home), _, _) => id.get_stub_with_location_hint(home)?,
+                (None, AdmissionRoute::DaemonControl { .. }, Some(hint)) => {
+                    id.get_stub_with_location_hint(hint)?
+                }
+                _ => id.get_stub()?,
+            };
             stub.fetch_with_request(request).await
         }
         AdmissionRoute::Circuit { circuit } => {
             let namespace = env.durable_object("RELAY_CIRCUITS")?;
-            let stub = namespace.id_from_string(circuit)?.get_stub()?;
+            let id = namespace.id_from_string(circuit)?;
+            // The first end to join creates the object, near the viewer when the ticket names a region.
+            // The hint is ignored once the object exists.
+            let stub = match claims.region.as_deref().filter(|region| is_region(region)) {
+                Some(region) => id.get_stub_with_location_hint(region)?,
+                None => id.get_stub()?,
+            };
             stub.fetch_with_request(request).await
         }
     }
+}
+
+/// How long this isolate reuses a slot's home for a Connect before asking the slot again.
+const HOME_CACHE_MS: u64 = 30_000;
+const HOME_CACHE_ENTRIES: usize = 4_096;
+
+thread_local! {
+    /// Homes this isolate has read, by slot, so a Connect usually skips the lookup. Only a home is
+    /// kept, never its absence: a slot whose daemon has not registered yet is asked again.
+    static HOMES: RefCell<HashMap<String, (&'static str, u64)>> = RefCell::new(HashMap::new());
+}
+
+/// The home of `slot`, recording `daemon` (the region of a daemon socket's edge) in the slot's
+/// first object, which keeps it (`crate::placement::next_home`). A Connect reuses a home this
+/// isolate read in the last [`HOME_CACHE_MS`].
+async fn slot_home(
+    env: &Env,
+    slot: &str,
+    daemon: Option<&'static str>,
+) -> Result<Option<&'static str>> {
+    let now_ms = Date::now().as_millis();
+    if daemon.is_none()
+        && let Some(home) = HOMES.with_borrow(|homes| {
+            homes
+                .get(slot)
+                .filter(|(_, at)| now_ms.saturating_sub(*at) < HOME_CACHE_MS)
+                .map(|(home, _)| *home)
+        })
+    {
+        return Ok(Some(home));
+    }
+    let stub = env.durable_object("RELAY_SLOTS")?.id_from_name(slot)?.get_stub()?;
+    let url = match daemon {
+        Some(daemon) => format!("https://relay.internal{HOME_PATH}?daemon={daemon}"),
+        None => format!("https://relay.internal{HOME_PATH}"),
+    };
+    let mut response = stub.fetch_with_request(Request::new(&url, Method::Post)?).await?;
+    let status = response.status_code();
+    let body = if status == 200 { response.text().await? } else { String::new() };
+    let Some(home) = home_from_lookup(status, &body) else {
+        return Err(worker::Error::RustError(format!("slot home: {status}")));
+    };
+    HOMES.with_borrow_mut(|homes| match home {
+        Some(home) => {
+            if homes.len() >= HOME_CACHE_ENTRIES {
+                homes.clear();
+            }
+            homes.insert(slot.to_owned(), (home, now_ms));
+        }
+        None => {
+            homes.remove(slot);
+        }
+    });
+    Ok(home)
 }
 
 /// GET /version: what the deploy healthcheck compares with the commit it shipped.
@@ -76,9 +184,13 @@ fn is_commit_sha(value: &str) -> bool {
     value.len() == 40 && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn authorized_at_edge(request: &Request, env: &Env, route: AdmissionRoute<'_>) -> Result<bool> {
+fn authorized_at_edge(
+    request: &Request,
+    env: &Env,
+    route: AdmissionRoute<'_>,
+) -> Result<Option<RelayTicketClaims>> {
     let Some(ticket) = bearer_ticket(request)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let key = env.secret("CMUX_RELAY_TICKET_KEY")?.to_string();
     let issuer = env
@@ -87,9 +199,9 @@ fn authorized_at_edge(request: &Request, env: &Env, route: AdmissionRoute<'_>) -
         .unwrap_or_else(|_| DEFAULT_TICKET_ISSUER.into());
     let now = Date::now().as_millis() / 1_000;
     let Ok(claims) = verify_ticket_claims(&ticket, key.as_bytes(), &issuer, now) else {
-        return Ok(false);
+        return Ok(None);
     };
-    Ok(claims_authorize_route(&claims, route))
+    Ok(claims_authorize_route(&claims, route).then_some(claims))
 }
 
 fn bearer_ticket(request: &Request) -> Result<Option<String>> {
@@ -129,65 +241,5 @@ fn claims_authorize_route(claims: &RelayTicketClaims, route: AdmissionRoute<'_>)
 }
 
 #[cfg(test)]
-mod tests {
-    use cmux_remote_protocol::{CircuitId, LaneToken};
-
-    use super::*;
-
-    fn claims(permission: RelayPermission, role: RelayRole) -> RelayTicketClaims {
-        RelayTicketClaims {
-            version: RelayTicketClaims::VERSION,
-            issuer: "issuer".into(),
-            permission,
-            role,
-            slot: "slot-a".into(),
-            circuit: None,
-            lane: None,
-            generation: None,
-            issued_at_unix: 50,
-            expires_at_unix: 100,
-        }
-    }
-
-    #[test]
-    fn version_reports_only_a_full_commit_sha() {
-        let sha = "0123456789abcdef0123456789abcdef01234567";
-        assert_eq!(version_body(Some(sha))["source_revision"], sha);
-        assert_eq!(version_body(None)["source_revision"], "unknown");
-        assert_eq!(version_body(Some("main"))["source_revision"], "unknown");
-        assert_eq!(version_body(Some(&sha.to_uppercase()))["source_revision"], "unknown");
-    }
-
-    #[test]
-    fn provider_tickets_cannot_materialize_other_slot_objects() {
-        let register = claims(RelayPermission::Register, RelayRole::Daemon);
-        assert!(claims_authorize_route(
-            &register,
-            AdmissionRoute::DaemonControl { slot: "slot-a" },
-        ));
-        assert!(!claims_authorize_route(
-            &register,
-            AdmissionRoute::DaemonControl { slot: "slot-b" },
-        ));
-        assert!(!claims_authorize_route(
-            &register,
-            AdmissionRoute::ClientControl { slot: "slot-a" },
-        ));
-    }
-
-    #[test]
-    fn join_ticket_only_materializes_its_bound_circuit_object() {
-        let mut join = claims(RelayPermission::Join, RelayRole::Client);
-        join.circuit = Some(CircuitId("ab".repeat(32)));
-        join.lane = Some(LaneToken("lane".into()));
-        join.generation = Some(3);
-        assert!(claims_authorize_route(
-            &join,
-            AdmissionRoute::Circuit { circuit: &"ab".repeat(32) },
-        ));
-        assert!(!claims_authorize_route(
-            &join,
-            AdmissionRoute::Circuit { circuit: &"cd".repeat(32) },
-        ));
-    }
-}
+#[path = "routing_tests.rs"]
+mod tests;
