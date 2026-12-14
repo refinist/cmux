@@ -42,7 +42,7 @@ final class PaneTypeMenuButton: NSView {
             updateColors()
         }
     }
-    /// Drawn inside the +'s box (``TabStripView/chooserInsidePlus``): the bare ⌄, centered, the + painting the hover.
+    /// Drawn inside the +'s box (``NewTabChooserInPlus``): the bare ⌄, centered, the + painting the hover.
     var inline = false {
         didSet { if oldValue != inline { needsLayout = true } }
     }

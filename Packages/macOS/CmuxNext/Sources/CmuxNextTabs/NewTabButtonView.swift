@@ -37,7 +37,7 @@ final class NewTabButtonView: NSView {
         set { look.segment = newValue ? .leading : .alone }
     }
     /// Points the + glyph leans toward the box's leading side while the ⌄ shows inside the box
-    /// (``TabStripView/chooserInsidePlus``); 0 centers it.
+    /// (``NewTabChooserInPlus``); 0 centers it.
     var glyphLean: CGFloat {
         get { look.glyphLean }
         set { look.glyphLean = newValue }

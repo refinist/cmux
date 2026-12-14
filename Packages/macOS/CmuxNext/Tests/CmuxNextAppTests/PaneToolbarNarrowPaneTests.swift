@@ -70,7 +70,7 @@ import Testing
         // that a strip has only once it lays out in a window. It reads the model now.
         let tabs = ["a", "b", "c", "d"].map { TabItem(id: TabID($0), title: $0) }
         let strip = TabStripView(model: TabStripModel(tabs: tabs, selectedID: TabID("a")))
-        #expect(strip.readableFloor >= CGFloat(TabStripView.readableTabCount) * min(strip.metrics.maxTabWidth, TabStripView.readableTabWidth))
+        #expect(TabRowReadableFloor.width(of: strip) >= CGFloat(TabRowReadableFloor.tabCount) * strip.metrics.maxTabWidth)
         let view = toolbar()
         view.strip = strip
         let narrow = view.paneWidth(in: 300, sharing: true)

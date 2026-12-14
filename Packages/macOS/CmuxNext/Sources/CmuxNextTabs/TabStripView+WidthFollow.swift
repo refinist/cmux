@@ -111,7 +111,7 @@ extension TabStripView {
         let buttonX = tabsClip.frame.minX + min(trailing - mapping.offset(isPinned: false), viewportWidth) + newTabLeadingGap
         let buttonHeight = NewTabButtonView.frameHeight
         let buttonFrame = CGRect(x: pixel(buttonX), y: pixel(basis.tabTop + (basis.tabHeight - buttonHeight) / 2), width: buttonWidth, height: buttonHeight)
-        let menuFrame = newTabMenuFrame(beside: buttonFrame)
+        let menuFrame = NewTabChooserInPlus.frame(beside: buttonFrame, in: self)
         if newTabButton.frame != buttonFrame {
             newTabButton.frame = buttonFrame
             moved = true
