@@ -92,8 +92,8 @@ public final class TerminalTabHost {
     static func exposeInPass(_ view: UIView, _ exposed: Bool) -> Bool {
         exposeToAccessibility(view, exposed)
         guard view.isUserInteractionEnabled != exposed else { return false }
-        if !exposed, !view.holdsFirstResponder {
-            view.isUserInteractionEnabled = false
+        if exposed || !view.holdsFirstResponder {
+            view.isUserInteractionEnabled = exposed
             return false
         }
         return true
@@ -190,7 +190,10 @@ public struct TerminalTabPage: View {
             }
             .onChange(of: isNeighbour) { _, neighbour in host.model.setPageNeighbour(neighbour) }
             .onChange(of: isCovered) { _, covered in host.model.setCoveredByWorkspace(covered) }
-            .onChange(of: isInteractive) { _, interactive in host.model.setPageShown(interactive) }
+            .onChange(of: isInteractive) { _, interactive in
+                host.model.setPageShown(interactive)
+                host.settleInput() // red: the seam of 41978878
+            }
             .onDisappear { host.model.setPageShown(false) }
             // No `.ignoresSafeArea()`: TabsKit lays the page out full screen and its insets
             // (`insets`) place the rows. SwiftUI measures a view's safe area on screen, through
