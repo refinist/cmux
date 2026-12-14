@@ -34,6 +34,10 @@ extension AcpmuxHub {
         case unknown
     }
 
+    /// Red stub: the fix's names, so its tests compile against the sources before it.
+    static let unknownSessionReason = "session.unknown"
+    static func saysGone(_ error: any Error) -> Bool { false }
+
     /// `_acpmux/info {sessionIds, row: true}`: the list's rows by key, and the keys with none.
     static let rowsCapability = "info-rows-v1"
 
