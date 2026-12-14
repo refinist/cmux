@@ -239,7 +239,11 @@ fn jpeg_to_i420_timed(jpeg: &[u8], width: u32, height: u32) -> Result<(I420, Ins
     };
     if channels == 3 {
         // The samples as coded: Y, Cb, Cr (chroma upsampled to full size).
-        decoder.set_color_transform(jpeg_decoder::ColorTransform::None);
+        // `RGB` is jpeg-decoder's identity interleave (no YCbCr math), so on a
+        // YCbCr JPEG it yields Y, Cb, Cr triples. Not `None`: in 0.3.2 its
+        // `color_no_convert` copies whole planar rows, padded to the block
+        // stride, into the interleaved buffer and panics past its end.
+        decoder.set_color_transform(jpeg_decoder::ColorTransform::RGB);
     }
     let pixels = decoder.decode().map_err(|e| format!("jpeg: {e}"))?;
     let decoded = Instant::now();
