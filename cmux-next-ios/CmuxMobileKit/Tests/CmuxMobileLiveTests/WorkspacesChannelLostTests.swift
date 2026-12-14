@@ -1585,8 +1585,6 @@ final class ClosingDaemonDialer: MacLinkDialer, @unchecked Sendable {
         // The drop: nothing goes through for 15 s, and the link's phase never says so. New channels
         // open into nothing.
         rig.dialer.holdsDaemon = true
-        // RED: what another suite's rig does when it binds its own "m1" (a Mac that does not page).
-        WorkspaceSync.notePages(false, macID: "m1")
         for second in 1...15 {
             rig.clock.advance(by: .seconds(1))
             try await letWokenTasksRun()
@@ -1621,6 +1619,61 @@ final class ClosingDaemonDialer: MacLinkDialer, @unchecked Sendable {
         #expect(sinceDrop.count - after.count <= 1, "the first channel asked more than its one next page into the drop: \(sinceDrop)")
         #expect(after.max() == pages - 1, "the rest of the pages did not come on the new channel: \(after)")
         #expect(rig.dialer.channels(on: link).count >= 2)
+    }
+
+    /// RED (not for landing). A part is on screen; its channel is lost and the rebind's channel answers
+    /// its setup line by line. `foreign`: before that channel opens, another suite's rig binds its own
+    /// "m1" (a Mac that does not page), which writes "m1 does not page" in the one record.
+    func partThenSetupOnANewChannel(foreign: Bool) async throws {
+        WorkspaceSync.notePages(true, macID: "m1")
+        defer { WorkspaceSync.forgetPages(macID: "m1") }
+        let pages = 60
+        let rig = try await rig(untilLive: false) { dialer in
+            dialer.pagedWorkspaces = pages
+            dialer.dripsDaemon = true
+        }
+        defer { rig.stop() }
+        let link = try #require(rig.session.currentLink)
+        let first = try await newestChannel(rig, on: link)
+        func rows() -> Int { rig.store.workspaces.filter { $0.macID == "m1" }.count }
+        func checkHonest(_ when: String) {
+            guard rows() > 0, rows() < pages else { return }
+            #expect(rig.store.macListReading.contains("m1"), "\(rows()) of \(pages) rows with nothing said \(when)")
+            #expect(rig.store.macListPartial.contains("m1"), "\(rows()) of \(pages) rows not said to be a part \(when)")
+        }
+        var lines = 0
+        while !(rig.phase == .live && rig.session.showsFirstRows) {
+            try await eventually("answer \(lines) on the slow path", within: .seconds(30)) { first.heldBytes > 0 }
+            first.deliverLine()
+            try await letWokenTasksRun()
+            lines += 1
+            try #require(lines < 30, "the first rows never showed")
+        }
+        checkHonest("once the first rows show")
+        if foreign { WorkspaceSync.notePages(false, macID: "m1") }
+        let opened = rig.dialer.daemonOpens
+        let askedBefore = rig.dialer.pagesAfter.count
+        rig.dialer.closeDaemonChannels()
+        try await nextTry(rig, in: Self.tries[0], "the first try")
+        try await eventually("the try's open") { rig.dialer.daemonOpens == opened + 1 }
+        let second = try await newestChannel(rig, on: link)
+        // The setup's five answers, one at a time.
+        for line in 1...5 {
+            try await eventually("setup answer \(line) on the new channel", within: .seconds(30)) { second.heldBytes > 0 }
+            second.deliverLine()
+            try await letWokenTasksRun()
+            checkHonest("after setup answer \(line) on the new channel (foreign write: \(foreign))")
+        }
+        #expect(rig.dialer.pagesAfter.dropFirst(askedBefore).first == 0,
+                "the new channel's setup did not ask a first page (foreign write: \(foreign)): \(rig.dialer.pagesAfter)")
+    }
+
+    @Test(.timeLimit(.minutes(2))) func redControlAPartStaysMarkedThroughANewChannelsSetup() async throws {
+        try await partThenSetupOnANewChannel(foreign: false)
+    }
+
+    @Test(.timeLimit(.minutes(2))) func redAnotherRigsBindOfM1PublishesOneRowAsTheList() async throws {
+        try await partThenSetupOnANewChannel(foreign: true)
     }
 
     /// The rig on bfdc3688 (cold load, cellular): the partial list showed for 16.6 s and "Updating…" for
