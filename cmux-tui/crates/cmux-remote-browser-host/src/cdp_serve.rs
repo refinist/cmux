@@ -256,7 +256,7 @@ fn jpeg_to_i420_timed(jpeg: &[u8], width: u32, height: u32) -> Result<(I420, Ins
     for r in 0..h.min(src_h) {
         let dst = &mut picture.y[r * w..r * w + w.min(src_w)];
         for (out, px) in dst.iter_mut().zip(row(r).chunks_exact(channels)) {
-            *out = t.luma[usize::from(px[0])];
+            *out = t.luma[if channels == 3 { luma_709(px) } else { usize::from(px[0]) }];
         }
     }
     if channels == 3 {
@@ -271,12 +271,44 @@ fn jpeg_to_i420_timed(jpeg: &[u8], width: u32, height: u32) -> Result<(I420, Ins
                     let sum = sum + u32::from(b[i + k]) + u32::from(b[j + k]);
                     usize::try_from((sum + 2) >> 2).unwrap_or(128)
                 };
-                u[x] = t.chroma[avg(1)];
-                v[x] = t.chroma[avg(2)];
+                let (cb, cr) = (signed(avg(1)), signed(avg(2)));
+                u[x] = t.chroma[chroma_709(cb, cr, CB_FROM_CB, CB_FROM_CR)];
+                v[x] = t.chroma[chroma_709(cb, cr, CR_FROM_CB, CR_FROM_CR)];
             }
         }
     }
     Ok((picture, decoded))
+}
+
+// A JFIF JPEG's samples are BT.601 full range; the stream is BT.709 video range
+// (cmux_encode::color::SCREEN, what bgrx_rect_to_i420 makes). YCbCr 601 -> 709 is
+// linear, so it is one 3x3 matrix (the 709 matrix times the 601 inverse), here in
+// 1/65536: Y' = Y - 0.118188 Cb - 0.212685 Cr, Cb' = 1.018639 Cb + 0.114618 Cr,
+// Cr' = 0.075050 Cb + 1.025327 Cr (Cb, Cr centred on 0).
+const Y_FROM_CB: i32 = -7746;
+const Y_FROM_CR: i32 = -13939;
+const CB_FROM_CB: i32 = 66758;
+const CB_FROM_CR: i32 = 7512;
+const CR_FROM_CB: i32 = 4918;
+const CR_FROM_CR: i32 = 67196;
+
+fn signed(c: usize) -> i32 {
+    i32::try_from(c).unwrap_or(128) - 128
+}
+
+fn to_sample(fixed: i32) -> usize {
+    usize::try_from(((fixed + (1 << 15)) >> 16).clamp(0, 255)).unwrap_or(0)
+}
+
+/// Full-range BT.709 luma of one Y, Cb, Cr (BT.601) sample.
+fn luma_709(px: &[u8]) -> usize {
+    let (cb, cr) = (signed(usize::from(px[1])), signed(usize::from(px[2])));
+    to_sample((i32::from(px[0]) << 16) + Y_FROM_CB * cb + Y_FROM_CR * cr)
+}
+
+/// Full-range BT.709 chroma (128-centred) from BT.601 Cb, Cr centred on 0.
+fn chroma_709(cb: i32, cr: i32, from_cb: i32, from_cr: i32) -> usize {
+    to_sample((128 << 16) + from_cb * cb + from_cr * cr)
 }
 
 /// The first path, kept to measure against (`CMUX_RB_JPEG_VIA_RGB=1`): the
