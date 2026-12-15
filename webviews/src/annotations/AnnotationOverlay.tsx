@@ -14,7 +14,7 @@ import { focusRoute } from "../ui/focusRoute";
 import { ViewerIcon as Icon } from "../agent-session/acpmux/icons/ViewerIcon";
 import { ArrowUpIcon } from "../agent-session/acpmux/icons/arrowUpIcon";
 import { MAX_ANNOTATION_ATTACHMENTS } from "./attachmentLimits";
-import { unionOf, visibleRects } from "./annotationAnchor";
+import { unionOf, visibleRects, annotationElementOf } from "./annotationAnchor";
 import { HALF, previewPlacement, spreadMarkers } from "./markerLayout";
 import { coversText, markerSpot, textNear } from "./markerClearance";
 import { selectTripleClickTarget } from "../agent-session/acpmux/annotations/textAnchor";
@@ -43,10 +43,10 @@ export type OverlayAnnotation = {
   id: string;
   annotation?: string;
   number?: number;
-  /** Files on the comment (a store with `attach`): drawn as chips in the editor. */
+  /** Files on the comment (a store with `attach`). */
   attachments?: readonly OverlayAttachment[];
 };
-/** A file on a comment, as the editor draws its chip: an image's bytes for its thumbnail. */
+/** A file on a comment: an image's bytes for its thumbnail. */
 export type OverlayAttachment = { id: string; name: string; kind: string; mimeType: string; data?: string };
 /** The annotation whose editor is open: `create` just made it (Escape deletes it), `edit` reopened it. */
 export type OverlayEditing = { id: string; mode: "create" | "edit" };
@@ -93,8 +93,7 @@ export type AnnotationOverlayStore<A extends OverlayAnnotation, C extends Overla
   send?(annotation: A, comment: string): void;
   /** The editor closed (saved, cancelled, dropped): focus goes back where the surface keeps it. */
   closed?(): void;
-  /** Reads `files` (picked, pasted or dropped on the editor) onto annotation `id`'s comment; the note
-   *  to show when some were refused. Absent: the editor takes no files. */
+  /** Reads `files` onto annotation `id`'s comment; the note to show when some were refused. */
   attach?(id: string, files: File[]): Promise<string | undefined>;
   /** Takes file `attachmentId` off annotation `id`'s comment. */
   detach?(id: string, attachmentId: string): void;
@@ -115,6 +114,10 @@ export type AnnotationLabels = {
   attach?: string;
   /** A file chip's ×. */
   removeAttachment?(name: string): string;
+  /** A chip standing for a file still being read. */
+  reading?: string;
+  /** The Send button's title while a file is still being read. */
+  stillReading?: string;
 };
 
 type Watched = { root: Element | null; rows?: string; mounts?: Element | null };
@@ -136,11 +139,27 @@ type Placed = {
   origin?: { x: number; y: number };
 };
 
-/** Whether a scroller lays its children out in flow (block): its layer is then a zero-size positioned float at
- *  its content's top left. A flex or grid scroller would take that as an item (a gap), so it is made the
- *  layer's containing block instead (`ANCHOR_ATTR`). */
+/** Whether a scroller lays its children out in flow (block): if it is not already a containing block,
+ *  its layer is a zero-size positioned float at its content's top left. A flex or grid scroller would
+ *  take that as an item (a gap), so it is made the layer's containing block instead (`ANCHOR_ATTR`). */
 function isInFlow(style: CSSStyleDeclaration): boolean {
   return !/flex|grid/.test(style.display);
+}
+
+/** Whether `style` already establishes a containing block for `position: absolute` children. */
+function isContainingBlock(style: CSSStyleDeclaration): boolean {
+  return (
+    style.position !== "static" ||
+    /strict|content|layout|paint/.test(style.contain ?? "") ||
+    Boolean(style.transform && style.transform !== "none")
+  );
+}
+
+/** Whether a scroller's anchored layer uses the zero-size float (`data-flow`) inserted at its start.
+ *  Scrollers that are already containing blocks (like `.acpmux-scroll` with `contain: strict`) append
+ *  the layer last as `position: absolute`, so it paints and hit-tests after all scrolled content. */
+function usesFlowLayer(style: CSSStyleDeclaration | undefined, scroller: Element): boolean {
+  return Boolean(style && !scroller.hasAttribute(ANCHOR_ATTR) && !isContainingBlock(style) && isInFlow(style));
 }
 
 /** The viewport place of a scroller's layer origin: its content's top left (the padding edge when it is
@@ -148,7 +167,7 @@ function isInFlow(style: CSSStyleDeclaration): boolean {
 function layerOrigin(doc: Document, scroller: Element): { x: number; y: number } {
   const box = scroller.getBoundingClientRect();
   const style = doc.defaultView?.getComputedStyle?.(scroller);
-  const inFlow = style ? isInFlow(style) && !scroller.hasAttribute(ANCHOR_ATTR) : false;
+  const inFlow = usesFlowLayer(style, scroller);
   return {
     x: box.left + scroller.clientLeft - scroller.scrollLeft + (inFlow ? Number.parseFloat(style!.paddingLeft) || 0 : 0),
     y: box.top + scroller.clientTop - scroller.scrollTop + (inFlow ? Number.parseFloat(style!.paddingTop) || 0 : 0),
@@ -169,12 +188,10 @@ function anchorable(doc: Document, scroller: Element | null | undefined): Elemen
   if (!box) return undefined;
   const style = doc.defaultView?.getComputedStyle?.(box);
   if (!style || box.hasAttribute(ANCHOR_ATTR)) return box;
-  // A block scroller is not touched: its layer is a zero-size float of its own, positioned in itself (`inFlow`),
+  if (isContainingBlock(style)) return box;
+  // A static, uncontained block scroller is not mutated: its layer is a zero-size float (`data-flow`),
   // so no descendant of the page's changes its containing block.
   if (isInFlow(style)) return box;
-  if (style.position !== "static") return box;
-  if (/strict|content|layout|paint/.test(style.contain ?? "")) return box;
-  if (style.transform && style.transform !== "none") return box;
   box.setAttribute(ANCHOR_ATTR, "");
   return box;
 }
@@ -238,17 +255,26 @@ function useScrollerLayers(doc: Document, scrollers: readonly Element[]): Map<El
   const kept = useRef(new Map<Element, HTMLElement>());
   useLayoutEffect(() => {
     const made = new Map<Element, HTMLElement>();
+    const toCreate: { scroller: Element; prev: HTMLElement | undefined; flow: boolean }[] = [];
+    // Read computed styles for every new scroller before mutating the DOM (no layout thrash in loop).
     for (const scroller of scrollers) {
-      let layer = kept.current.get(scroller);
-      if (!layer || layer.parentNode !== scroller || layer.ownerDocument !== doc) {
-        layer?.remove();
-        layer = doc.createElement("div");
-        layer.className = "cv-annotation-layer cv-annotation-markers cv-annotation-markers--anchored";
+      const prev = kept.current.get(scroller);
+      if (prev && prev.parentNode === scroller && prev.ownerDocument === doc) {
+        made.set(scroller, prev);
+      } else {
         const style = doc.defaultView?.getComputedStyle?.(scroller);
-        if (style && isInFlow(style) && !scroller.hasAttribute(ANCHOR_ATTR)) {
-          layer.dataset.flow = "";
-          scroller.insertBefore(layer, scroller.firstChild);
-        } else scroller.appendChild(layer);
+        toCreate.push({ scroller, prev, flow: usesFlowLayer(style, scroller) });
+      }
+    }
+    for (const { scroller, prev, flow } of toCreate) {
+      prev?.remove();
+      const layer = doc.createElement("div");
+      layer.className = "cv-annotation-layer cv-annotation-markers cv-annotation-markers--anchored";
+      if (flow) {
+        layer.dataset.flow = "";
+        scroller.insertBefore(layer, scroller.firstChild);
+      } else {
+        scroller.appendChild(layer);
       }
       made.set(scroller, layer);
     }
@@ -376,11 +402,12 @@ function useSelectionCandidate<C extends OverlayCandidate>(
   enabled: boolean,
   read: (doc: Document) => C | undefined,
   scrollerOf?: (doc: Document, node: Node) => Element | null | undefined,
+  clipOf?: (doc: Document, node: Node) => { top: number; bottom: number },
 ): [ToolbarPlace<C> | undefined, () => void] {
   const [shown, setShown] = useState<ToolbarPlace<C>>();
-  const latest = useRef({ read, scrollerOf });
+  const latest = useRef({ read, scrollerOf, clipOf });
   useLayoutEffect(() => {
-    latest.current = { read, scrollerOf };
+    latest.current = { read, scrollerOf, clipOf };
   });
   useEffect(() => {
     if (!enabled) {
@@ -391,22 +418,31 @@ function useSelectionCandidate<C extends OverlayCandidate>(
     if (!view) return;
     let down = false;
     let frame = 0;
+    const isToolbarTarget = (target: EventTarget | null) =>
+      Boolean(annotationElementOf(target as Node | null)?.closest(".cv-annotation-toolbar"));
     const update = () => {
       frame = 0;
       if (down) return;
       const candidate = latest.current.read(doc);
       if (!candidate) return setShown(undefined);
-      const node = doc.getSelection()?.anchorNode;
+      const selection = doc.getSelection();
+      const anchorNode = selection?.anchorNode ?? null;
+      const focusNode = selection?.focusNode ?? null;
+      const resolvedScroller =
+        (anchorNode ? latest.current.scrollerOf?.(doc, anchorNode) : undefined) ??
+        (focusNode ? latest.current.scrollerOf?.(doc, focusNode) : undefined);
       // Drawn in the words' scroller (or the body): it rides the scroll, nothing reads it per frame.
-      const scroller = anchorable(doc, node ? latest.current.scrollerOf?.(doc, node) : undefined);
+      const scroller = anchorable(doc, resolvedScroller);
       if (!scroller) return setShown({ candidate });
       const box = scroller.getBoundingClientRect();
       const left = box.left + scroller.clientLeft;
-      const top = box.top + scroller.clientTop;
+      const rawTop = box.top + scroller.clientTop;
+      const clipNode = anchorNode ?? focusNode;
+      const clipTop = clipNode && latest.current.clipOf ? latest.current.clipOf(doc, clipNode).top : rawTop;
       setShown({
         candidate,
         scroller,
-        box: { left, top, right: left + scroller.clientWidth },
+        box: { left, top: Math.max(rawTop, clipTop), right: left + scroller.clientWidth },
         origin: layerOrigin(doc, scroller),
       });
     };
@@ -416,16 +452,21 @@ function useSelectionCandidate<C extends OverlayCandidate>(
     const pointerDown = (event: PointerEvent) => {
       // A right-click (or ⌃-click on a Mac) keeps the toolbar: it opens the selection's menu.
       if (event.button !== 0 || (isMac && event.ctrlKey)) return;
-      if (event.target instanceof Element && event.target.closest(".cv-annotation-toolbar")) return;
+      if (isToolbarTarget(event.target)) return;
       down = true;
       setShown(undefined);
     };
-    const pointerUp = (event: PointerEvent) => {
+    const endPointer = (event: Event) => {
+      // Do not re-read/race while the user is completing a click on the toolbar itself.
+      if (!down && isToolbarTarget(event.target)) return;
       down = false;
-      if (event.detail >= 3 && selectTripleClickTarget(doc, event.target)) {
-        schedule();
-        return;
-      }
+      // A WebKit accessibility triple click can leave the selection collapsed: select its paragraph.
+      if (((event as Partial<MouseEvent>).detail ?? 0) >= 3) selectTripleClickTarget(doc, event.target);
+      schedule();
+    };
+    const onBlur = () => {
+      if (!down) return;
+      down = false;
       schedule();
     };
     const click = (event: MouseEvent) => {
@@ -433,7 +474,12 @@ function useSelectionCandidate<C extends OverlayCandidate>(
       if (selectTripleClickTarget(doc, event.target)) schedule();
     };
     doc.addEventListener("pointerdown", pointerDown, true);
-    doc.addEventListener("pointerup", pointerUp, true);
+    doc.addEventListener("pointerup", endPointer, true);
+    doc.addEventListener("pointercancel", endPointer, true);
+    view.addEventListener("pointerup", endPointer, true);
+    view.addEventListener("pointercancel", endPointer, true);
+    view.addEventListener("mouseup", endPointer, true);
+    view.addEventListener("blur", onBlur);
     doc.addEventListener("click", click, true);
     doc.addEventListener("keyup", schedule);
     doc.addEventListener("dblclick", schedule);
@@ -442,7 +488,12 @@ function useSelectionCandidate<C extends OverlayCandidate>(
     return () => {
       if (frame) view.cancelAnimationFrame(frame);
       doc.removeEventListener("pointerdown", pointerDown, true);
-      doc.removeEventListener("pointerup", pointerUp, true);
+      doc.removeEventListener("pointerup", endPointer, true);
+      doc.removeEventListener("pointercancel", endPointer, true);
+      view.removeEventListener("pointerup", endPointer, true);
+      view.removeEventListener("pointercancel", endPointer, true);
+      view.removeEventListener("mouseup", endPointer, true);
+      view.removeEventListener("blur", onBlur);
       doc.removeEventListener("click", click, true);
       doc.removeEventListener("keyup", schedule);
       doc.removeEventListener("dblclick", schedule);
@@ -515,7 +566,13 @@ export function AnnotationOverlay<A extends OverlayAnnotation, C extends Overlay
   labels: AnnotationLabels;
 }) {
   const draft = store.draft;
-  const [shownToolbar, dismissToolbar] = useSelectionCandidate(doc, enabled, surface.candidate, surface.scroller);
+  const [shownToolbar, dismissToolbar] = useSelectionCandidate(
+    doc,
+    enabled,
+    surface.candidate,
+    surface.scroller,
+    surface.clip,
+  );
   const candidate = shownToolbar?.candidate;
   const [placed, setPlaced] = useState<Placed[] & { fixed?: boolean }>([]);
   const [hovered, setHovered] = useState<string>();
@@ -584,36 +641,40 @@ export function AnnotationOverlay<A extends OverlayAnnotation, C extends Overlay
   // needs to also follow"): placed once in the scroller's content, so it moves with the selection and
   // no script runs per scrolled frame. Fixed over the page (and placed again on scroll) otherwise.
   const toolbarLayer = shownToolbar?.scroller ? layers.get(shownToolbar.scroller) : undefined;
-  const toolbar = candidate
-    ? (() => {
-        const anchored = toolbarLayer ? shownToolbar : undefined;
-        const origin = anchored?.origin ?? { x: 0, y: 0 };
-        const box = anchored?.box ?? { left: 0, top: 0, right: width };
-        const left = candidate.rect.left + candidate.rect.width / 2;
-        // The scroller clips what it holds: with no room above the words the toolbar goes under them.
-        const below = anchored !== undefined && candidate.rect.top - GAP - TOOLBAR_ROOM < box.top;
-        const top = below ? candidate.rect.bottom + GAP : candidate.rect.top - GAP;
-        const style: CSSProperties = {
-          left: left - origin.x,
-          top: top - origin.y,
-          maxWidth: box.right - box.left - 16,
-          transform: `translateX(clamp(${box.left + GAP - left}px, -50%, calc(${box.right - GAP - left}px - 100%)))${below ? "" : " translateY(-100%)"}`,
-        };
-        return (
-          <div
-            className={`cv-annotation-toolbar-anchor${anchored ? " cv-annotation-toolbar-anchor--anchored" : ""}`}
-            style={style}
-          >
-            {/* The press keeps the selection: the toolbar reads it on click. */}
-            <Surface role="popover" className="cv-annotation-toolbar" onMouseDown={(event) => event.preventDefault()}>
-              <Button bare className="cv-annotation-toolbar__button" onClick={add}>
-                {labels.addToChat}
-              </Button>
-            </Surface>
-          </div>
-        );
-      })()
-    : null;
+  // When the toolbar targets a scroller layer that is about to mount in the synchronous useLayoutEffect,
+  // wait for that layer instead of briefly mounting fixed in doc.body and remounting one frame later.
+  const waitingForToolbarLayer = Boolean(shownToolbar?.scroller && !toolbarLayer);
+  const toolbar =
+    candidate && !waitingForToolbarLayer
+      ? (() => {
+          const anchored = toolbarLayer ? shownToolbar : undefined;
+          const origin = anchored?.origin ?? { x: 0, y: 0 };
+          const box = anchored?.box ?? { left: 0, top: 0, right: width };
+          const left = candidate.rect.left + candidate.rect.width / 2;
+          // With no room above the words inside the visible band, place the toolbar cleanly below them.
+          const below = candidate.rect.top - GAP - TOOLBAR_ROOM < box.top;
+          const top = below ? candidate.rect.bottom + GAP : candidate.rect.top - GAP;
+          const style: CSSProperties = {
+            left: left - origin.x,
+            top: top - origin.y,
+            maxWidth: box.right - box.left - 16,
+            transform: `translateX(clamp(${box.left + GAP - left}px, -50%, calc(${box.right - GAP - left}px - 100%)))${below ? "" : " translateY(-100%)"}`,
+          };
+          return (
+            <div
+              className={`cv-annotation-toolbar-anchor${anchored ? " cv-annotation-toolbar-anchor--anchored" : ""}`}
+              style={style}
+            >
+              {/* The press keeps the selection: the toolbar reads it on click. */}
+              <Surface role="popover" className="cv-annotation-toolbar" onMouseDown={(event) => event.preventDefault()}>
+                <Button bare className="cv-annotation-toolbar__button" onClick={add}>
+                  {labels.addToChat}
+                </Button>
+              </Surface>
+            </div>
+          );
+        })()
+      : null;
 
   const originOf = (marker: Placed) => (marker.scroller && layers.get(marker.scroller) ? marker.origin : undefined);
   const markerButton = (marker: Placed) => {
@@ -921,7 +982,7 @@ function AnnotationEditor<A extends OverlayAnnotation, C extends OverlayCandidat
       else close();
     };
     const pointerDown = (event: PointerEvent) => {
-      const target = event.target instanceof Element ? event.target : null;
+      const target = annotationElementOf(event.target as Node | null);
       if (!target || frame.current?.contains(target)) return;
       // Another marker opens its own editor: an opened one just hands over, a new one with a comment
       // typed holds (its comment lives only here).

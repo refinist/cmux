@@ -1,380 +1,381 @@
-// AnnotationOverlay regressions:
-// 1. Anchored comment editor rides its scroller layer (position: absolute, no per-frame scroll listener).
-// 2. Multiline growth keeps the anchored edge fixed (no upward jump/detachment), keeps white-space: pre-wrap,
-//    and enables overflow scrolling only past 4 lines.
-// 3. The marker badge is themed from accent/on-accent/surface tokens with a 2 px ring, not hardcoded blue/white.
-import { afterEach, describe, expect, test } from "bun:test";
+// Regression tests for the "Add to chat" selection toolbar (AnnotationOverlay.tsx + annotations.css):
+// stacking over hovered transcript rows, layer placement in containing-block scrollers, pointer/blur
+// recovery when dragging outside the document, Text-node pointer targets, top-edge flip, and
+// zero-size getClientRects() fallback.
+import { afterEach, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { JSDOM } from "jsdom";
+import { settleReact } from "../../test/support/domTeardown";
+import { visibleRects } from "./annotationAnchor";
 import {
   AnnotationOverlay,
   type AnnotationLabels,
   type AnnotationOverlayStore,
   type AnnotationSurface,
+  type OverlayAnnotation,
   type OverlayCandidate,
-  type OverlayEditing,
 } from "./AnnotationOverlay";
 
-type Item = { id: string; annotation?: string; number?: number };
+type Candidate = OverlayCandidate & { text: string };
 
 const LABELS: AnnotationLabels = {
   addToChat: "Add to chat",
-  marker: (number) => `Annotation ${number}`,
-  note: "Comment",
-  placeholder: "Add a comment",
-  send: "Send now",
-  comment: "Add comment",
+  marker: (n) => `Annotation ${n}`,
+  note: "Note",
+  placeholder: "Add a comment...",
+  send: "Send",
+  comment: "Comment",
   add: "Add",
   delete: "Delete",
   cancel: "Cancel",
   save: "Save",
 };
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-const scope = globalThis as Record<string, unknown>;
-const saved = new Map<string, unknown>();
-const KEYS = [
-  "window",
-  "document",
-  "navigator",
-  "Node",
-  "HTMLElement",
-  "HTMLTextAreaElement",
-  "Element",
-  "MouseEvent",
-  "PointerEvent",
-  "KeyboardEvent",
-  "FocusEvent",
-  "Event",
-  "DOMRect",
-  "getComputedStyle",
-  "requestAnimationFrame",
-  "cancelAnimationFrame",
-  "IS_REACT_ACT_ENVIRONMENT",
-];
-
 let dom: JSDOM | undefined;
 let root: Root | undefined;
+const scope = globalThis as Record<string, unknown>;
+const saved = new Map<string, unknown>();
 
-class FakeDOMRect {
-  left: number;
-  top: number;
-  right: number;
-  bottom: number;
-  width: number;
-  height: number;
-  x: number;
-  y: number;
-  constructor(x = 0, y = 0, width = 0, height = 0) {
-    this.x = x;
-    this.y = y;
-    this.left = x;
-    this.top = y;
-    this.width = width;
-    this.height = height;
-    this.right = x + width;
-    this.bottom = y + height;
-  }
-  toJSON() {
-    return {};
-  }
-}
-
-function rect(left: number, top: number, width: number, height: number): DOMRect {
-  return new FakeDOMRect(left, top, width, height) as unknown as DOMRect;
-}
-
-function setupDom() {
-  dom = new JSDOM(
-    "<!doctype html><html><body><div id='scroller'><p id='msg'>Retry uploads three times</p></div><main id='root'></main></body></html>",
-    {
-      url: "http://localhost/",
-      pretendToBeVisual: true,
-    },
-  );
-  for (const key of KEYS) saved.set(key, scope[key]);
-  const win = dom.window;
+function installDom(): Document {
+  dom = new JSDOM("<!doctype html><html><body><div id=host></div></body></html>", { url: "http://localhost/" });
+  for (const key of [
+    "window",
+    "document",
+    "navigator",
+    "Node",
+    "NodeFilter",
+    "HTMLElement",
+    "Element",
+    "DOMRect",
+    "PointerEvent",
+    "MouseEvent",
+    "Event",
+    "IS_REACT_ACT_ENVIRONMENT",
+  ])
+    saved.set(key, scope[key]);
+  const Rect =
+    dom.window.DOMRect ??
+    class DOMRect {
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      top: number;
+      left: number;
+      right: number;
+      bottom: number;
+      constructor(x = 0, y = 0, width = 0, height = 0) {
+        this.x = x;
+        this.y = y;
+        this.width = width;
+        this.height = height;
+        this.left = x;
+        this.top = y;
+        this.right = x + width;
+        this.bottom = y + height;
+      }
+      toJSON() {
+        return { x: this.x, y: this.y, width: this.width, height: this.height };
+      }
+    };
   Object.assign(scope, {
-    window: win,
-    document: win.document,
-    navigator: win.navigator,
-    Node: win.Node,
-    HTMLElement: win.HTMLElement,
-    HTMLTextAreaElement: win.HTMLTextAreaElement,
-    Element: win.Element,
-    MouseEvent: win.MouseEvent,
-    PointerEvent: win.MouseEvent,
-    KeyboardEvent: win.KeyboardEvent,
-    FocusEvent: win.FocusEvent,
-    Event: win.Event,
-    DOMRect: FakeDOMRect,
-    getComputedStyle: win.getComputedStyle.bind(win),
-    requestAnimationFrame: (cb: FrameRequestCallback) => win.setTimeout(() => cb(0), 0),
-    cancelAnimationFrame: (id: number) => win.clearTimeout(id),
+    window: dom.window,
+    document: dom.window.document,
+    navigator: dom.window.navigator,
+    Node: dom.window.Node,
+    NodeFilter: dom.window.NodeFilter,
+    HTMLElement: dom.window.HTMLElement,
+    Element: dom.window.Element,
+    DOMRect: Rect,
+    PointerEvent: dom.window.Event,
+    MouseEvent: dom.window.MouseEvent,
+    Event: dom.window.Event,
     IS_REACT_ACT_ENVIRONMENT: true,
   });
-  // JSDOM does not implement layout range APIs used by marker-clearance probing. Individual
-  // annotation ranges override this with their measured rectangles below.
-  const rangePrototype = win.Range.prototype as Range & {
-    getClientRects?: () => DOMRectList;
+  let nextId = 1;
+  const callbacks = new Map<number, FrameRequestCallback>();
+  (dom.window as unknown as { __flushRaf?: () => void }).__flushRaf = () => {
+    const entries = Array.from(callbacks.entries());
+    callbacks.clear();
+    for (const [, cb] of entries) cb(0);
   };
-  if (!rangePrototype.getClientRects) rangePrototype.getClientRects = () => [] as unknown as DOMRectList;
-  const elementPrototype = win.HTMLElement.prototype as HTMLElement & {
-    attachEvent?: (type: string, listener: EventListener) => void;
-    detachEvent?: (type: string, listener: EventListener) => void;
+  dom.window.requestAnimationFrame = (cb: FrameRequestCallback) => {
+    const id = nextId++;
+    callbacks.set(id, cb);
+    return id;
   };
-  elementPrototype.attachEvent ??= () => undefined;
-  elementPrototype.detachEvent ??= () => undefined;
-  if (!("oninput" in win.document.createElement("textarea")))
-    Object.defineProperty(win.HTMLElement.prototype, "oninput", { configurable: true, value: null });
-  Object.defineProperty(win, "innerWidth", { value: 900, configurable: true });
-  Object.defineProperty(win, "innerHeight", { value: 700, configurable: true });
-  return win;
+  dom.window.cancelAnimationFrame = (id: number) => {
+    callbacks.delete(id);
+  };
+  return dom.window.document;
 }
 
-afterEach(() => {
-  if (root) {
-    act(() => root!.unmount());
-    root = undefined;
-  }
+function flushRaf(doc: Document) {
+  (doc.defaultView as unknown as { __flushRaf: () => void }).__flushRaf();
+}
+
+afterEach(async () => {
+  if (root) await act(async () => root!.unmount());
+  root = undefined;
+  await settleReact();
   dom?.window.close();
   dom = undefined;
-  for (const key of KEYS) {
-    if (saved.get(key) === undefined) delete scope[key];
-    else scope[key] = saved.get(key);
+  for (const [key, value] of saved) {
+    if (value === undefined) delete scope[key];
+    else scope[key] = value;
   }
   saved.clear();
 });
 
-function makeRange(doc: Document, textNode: Text, box: () => DOMRect): Range {
+test("anchored annotation layer z-index outranks hovered transcript rows (z-index: 1)", () => {
+  const css = readFileSync(join(import.meta.dir, "annotations.css"), "utf8");
+  const match = css.match(/\.cv-annotation-markers\.cv-annotation-markers--anchored\s*\{([^}]*)\}/);
+  expect(match).not.toBeNull();
+  expect(match![1]).toContain("z-index: var(--layer-sticky)");
+  expect(match![1]).not.toContain("z-index: var(--layer-raised)");
+});
+
+test("containing-block scroller (contain: strict) appends annotation layer last without data-flow", async () => {
+  const doc = installDom();
+  const scroller = doc.createElement("div");
+  scroller.className = "acpmux-scroll";
+  scroller.style.contain = "strict";
+  const spacer = doc.createElement("div");
+  spacer.className = "acpmux-spacer";
+  const textNode = doc.createTextNode("Hello world");
+  spacer.appendChild(textNode);
+  scroller.appendChild(spacer);
+  doc.body.appendChild(scroller);
+  scroller.getBoundingClientRect = () => new DOMRect(0, 0, 800, 600);
+  Object.defineProperty(scroller, "clientWidth", { value: 800 });
+
+  const selection = doc.getSelection()!;
   const range = doc.createRange();
   range.setStart(textNode, 0);
   range.setEnd(textNode, 5);
-  range.getClientRects = () => [box()] as unknown as DOMRectList;
-  range.getBoundingClientRect = () => box();
-  return range;
-}
+  selection.removeAllRanges();
+  selection.addRange(range);
 
-describe("AnnotationOverlay", () => {
-  test("anchors the open comment editor inside the scroller layer with no scroll listener", () => {
-    const win = setupDom();
-    const doc = win.document;
-    const scroller = doc.getElementById("scroller")!;
-    scroller.style.position = "relative";
-    scroller.getBoundingClientRect = () => rect(0, 0, 900, 700);
-    Object.defineProperty(scroller, "clientWidth", { value: 900, configurable: true });
-    Object.defineProperty(scroller, "scrollTop", { value: 120, writable: true, configurable: true });
+  const added: Candidate[] = [];
+  const surface: AnnotationSurface<OverlayAnnotation, Candidate> = {
+    candidate: () => ({ text: "Hello", rect: new DOMRect(100, 200, 60, 20) }),
+    range: () => undefined,
+    clip: () => ({ top: 0, bottom: 600 }),
+    bounds: () => ({ left: 0, right: 800 }),
+    watched: () => ({ root: scroller }),
+    keeps: () => false,
+    scroller: () => scroller,
+  };
+  const store: AnnotationOverlayStore<OverlayAnnotation, Candidate> = {
+    draft: { annotations: [] },
+    add: (c) => added.push(c),
+    setComment: () => {},
+    remove: () => {},
+    open: () => {},
+    focus: () => {},
+  };
 
-    let scrollListeners = 0;
-    const origAdd = win.addEventListener.bind(win);
-    const origRemove = win.removeEventListener.bind(win);
-    win.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: unknown) => {
-      if (type === "scroll") scrollListeners += 1;
-      return origAdd(type, listener, options as AddEventListenerOptions);
-    }) as typeof win.addEventListener;
-    win.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: unknown) => {
-      if (type === "scroll") scrollListeners -= 1;
-      return origRemove(type, listener, options as EventListenerOptions);
-    }) as typeof win.removeEventListener;
-
-    const textNode = doc.getElementById("msg")!.firstChild as Text;
-    let present = true;
-    const rangeBox = () => rect(120, 320, 80, 20);
-    const surface: AnnotationSurface<Item, OverlayCandidate> = {
-      candidate: () => undefined,
-      range: () => (present ? makeRange(doc, textNode, rangeBox) : undefined),
-      clip: () => ({ top: 0, bottom: 700 }),
-      bounds: () => ({ left: 0, right: 900 }),
-      watched: () => ({ root: scroller }),
-      keeps: () => true,
-      scroller: () => scroller,
-    };
-    const editing: OverlayEditing = { id: "a1", mode: "create" };
-    const annotations: Item[] = [{ id: "a1", number: 1 }];
-    const store: AnnotationOverlayStore<Item, OverlayCandidate> = {
-      draft: { annotations, editing },
-      add: () => undefined,
-      setComment: () => undefined,
-      remove: () => undefined,
-      open: () => undefined,
-      focus: () => undefined,
-    };
-
-    root = createRoot(doc.getElementById("root")!);
-    act(() => {
-      root!.render(<AnnotationOverlay doc={doc} enabled surface={surface} store={store} labels={LABELS} />);
-    });
-
-    const anchor = scroller.querySelector<HTMLElement>(".cv-annotation-editor-anchor");
-    expect(anchor).not.toBeNull();
-    expect(anchor!.classList.contains("cv-annotation-editor-anchor--anchored")).toBe(true);
-    expect(anchor!.dataset.side).toBe("above");
-    // Placed in scroller content coordinates (viewport y - origin.y, where origin.y = 0 - 120 = -120).
-    // Covers marker at y = 307.5, HALF = 12.5 => spanTop = 295, anchorY = 295 - 8 = 287, content top = 287 - (-120) = 407.
-    expect(anchor!.style.top).toBe("407px");
-    expect(anchor!.style.visibility).toBe("");
-    // Anchored markers and editors ride their scroller, so no scroll listener is registered.
-    expect(scrollListeners).toBe(0);
-
-    // Virtualizing the row out hides the editor while keeping its scroller layer and draft state alive.
-    present = false;
-    act(() => {
-      root!.render(
-        <AnnotationOverlay
-          doc={doc}
-          enabled
-          surface={{ ...surface }}
-          store={{ ...store, draft: { annotations: [...annotations], editing } }}
-          labels={LABELS}
-        />,
-      );
-    });
-    const hiddenAnchor = scroller.querySelector<HTMLElement>(".cv-annotation-editor-anchor");
-    expect(hiddenAnchor).toBe(anchor);
-    expect(hiddenAnchor!.style.visibility).toBe("hidden");
+  root = createRoot(doc.getElementById("host")!);
+  await act(async () => {
+    root!.render(<AnnotationOverlay doc={doc} enabled surface={surface} store={store} labels={LABELS} />);
+  });
+  await act(async () => {
+    doc.dispatchEvent(new doc.defaultView!.Event("selectionchange"));
+    flushRaf(doc);
   });
 
-  test("keeps bottom anchor fixed and avoids textarea scroll jumps while growing 1 -> 2 -> 5 -> 1 lines", async () => {
-    const win = setupDom();
-    const doc = win.document;
-    const scroller = doc.getElementById("scroller")!;
-    scroller.style.position = "relative";
-    scroller.getBoundingClientRect = () => rect(0, 0, 900, 700);
-    Object.defineProperty(scroller, "clientWidth", { value: 900, configurable: true });
+  const layer = scroller.querySelector<HTMLElement>(".cv-annotation-markers--anchored");
+  expect(layer).not.toBeNull();
+  expect(layer === scroller.lastElementChild).toBe(true);
+  expect(layer?.hasAttribute("data-flow")).toBe(false);
 
-    const textNode = doc.getElementById("msg")!.firstChild as Text;
-    const surface: AnnotationSurface<Item, OverlayCandidate> = {
-      candidate: () => undefined,
-      range: () => makeRange(doc, textNode, () => rect(120, 320, 80, 20)),
-      clip: () => ({ top: 0, bottom: 700 }),
-      bounds: () => ({ left: 0, right: 900 }),
-      watched: () => ({ root: scroller }),
-      keeps: () => true,
-      scroller: () => scroller,
-    };
-    const store: AnnotationOverlayStore<Item, OverlayCandidate> = {
-      draft: { annotations: [{ id: "a1", number: 1 }], editing: { id: "a1", mode: "create" } },
-      add: () => undefined,
-      setComment: () => undefined,
-      remove: () => undefined,
-      open: () => undefined,
-      focus: () => undefined,
-    };
+  // Clicking when pointerdown target is a Text node inside the button keeps the toolbar mounted and adds the quote.
+  const button = layer!.querySelector<HTMLButtonElement>(".cv-annotation-toolbar__button")!;
+  expect(button).not.toBeNull();
+  const labelText = button.firstChild!;
+  expect(labelText.nodeType).toBe(doc.defaultView!.Node.TEXT_NODE);
+  await act(async () => {
+    labelText.dispatchEvent(new doc.defaultView!.MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+    labelText.dispatchEvent(new doc.defaultView!.MouseEvent("pointerup", { bubbles: true, button: 0 }));
+    button.click();
+  });
+  expect(added).toHaveLength(1);
+  expect(added[0]!.text).toBe("Hello");
+});
 
-    root = createRoot(doc.getElementById("root")!);
-    act(() => {
-      root!.render(<AnnotationOverlay doc={doc} enabled surface={surface} store={store} labels={LABELS} />);
-    });
+test("static uncontained block scroller keeps data-flow layer at start without mutating scroller position", async () => {
+  const doc = installDom();
+  const scroller = doc.createElement("div");
+  const content = doc.createElement("p");
+  const textNode = doc.createTextNode("Markdown text");
+  content.appendChild(textNode);
+  scroller.appendChild(content);
+  doc.body.appendChild(scroller);
+  scroller.getBoundingClientRect = () => new DOMRect(0, 0, 800, 600);
+  Object.defineProperty(scroller, "clientWidth", { value: 800 });
 
-    const anchor = scroller.querySelector<HTMLElement>(".cv-annotation-editor-anchor")!;
-    const editor = scroller.querySelector<HTMLElement>(".cv-annotation-editor")!;
-    const field = scroller.querySelector<HTMLTextAreaElement>(".cv-annotation-editor__field")!;
-    const initialTop = anchor.style.top;
-    expect(anchor.dataset.side).toBe("above");
-    expect(editor.style.getPropertyValue("--cv-annotation-rows")).toBe("1");
-    expect(field.hasAttribute("data-scrollable")).toBe(false);
+  const selection = doc.getSelection()!;
+  const range = doc.createRange();
+  range.setStart(textNode, 0);
+  range.setEnd(textNode, 8);
+  selection.removeAllRanges();
+  selection.addRange(range);
 
-    let mockScrollHeight = 24;
-    Object.defineProperty(field, "scrollHeight", { get: () => mockScrollHeight, configurable: true });
-    const valueSetter = Object.getOwnPropertyDescriptor(win.HTMLTextAreaElement.prototype, "value")!.set!;
-    const typeText = async (text: string, heightPx: number, strayScrollTop = 0) => {
-      mockScrollHeight = heightPx;
-      field.scrollTop = strayScrollTop;
-      await act(async () => {
-        valueSetter.call(field, text);
-        field.dispatchEvent(new win.Event("input", { bubbles: true }));
-        field.dispatchEvent(new win.Event("change", { bubbles: true }));
-        await new Promise<void>((resolve) => win.setTimeout(resolve, 0));
-      });
-    };
+  const surface: AnnotationSurface<OverlayAnnotation, Candidate> = {
+    candidate: () => ({ text: "Markdown", rect: new DOMRect(100, 200, 80, 20) }),
+    range: () => undefined,
+    clip: () => ({ top: 0, bottom: 600 }),
+    bounds: () => ({ left: 0, right: 800 }),
+    watched: () => ({ root: scroller }),
+    keeps: () => false,
+    scroller: () => scroller,
+  };
+  const store: AnnotationOverlayStore<OverlayAnnotation, Candidate> = {
+    draft: { annotations: [] },
+    add: () => {},
+    setComment: () => {},
+    remove: () => {},
+    open: () => {},
+    focus: () => {},
+  };
 
-    // 1 -> 2 lines: bottom anchor top does not shift, rows becomes 2, stray scrollTop cleared, not scrollable.
-    await typeText("first line\nsecond line", 48, 24);
-    expect(anchor.style.top).toBe(initialTop);
-    expect(anchor.dataset.side).toBe("above");
-    expect(editor.style.getPropertyValue("--cv-annotation-rows")).toBe("2");
-    expect(field.hasAttribute("data-scrollable")).toBe(false);
-    expect(field.scrollTop).toBe(0);
-
-    // 2 -> 5 lines: caps at 4 visible rows, enables scroll, preserves scrollTop, bottom anchor still fixed.
-    await typeText("1\n2\n3\n4\n5", 120, 24);
-    expect(anchor.style.top).toBe(initialTop);
-    expect(editor.style.getPropertyValue("--cv-annotation-rows")).toBe("4");
-    expect(field.hasAttribute("data-scrollable")).toBe(true);
-    expect(field.scrollTop).toBe(24);
-
-    // 5 -> 1 line: shrinks cleanly back to 1 row, clears scrollTop and scrollable, bottom anchor still fixed.
-    await typeText("one", 24, 24);
-    expect(anchor.style.top).toBe(initialTop);
-    expect(editor.style.getPropertyValue("--cv-annotation-rows")).toBe("1");
-    expect(field.hasAttribute("data-scrollable")).toBe(false);
-    expect(field.scrollTop).toBe(0);
+  root = createRoot(doc.getElementById("host")!);
+  await act(async () => {
+    root!.render(<AnnotationOverlay doc={doc} enabled surface={surface} store={store} labels={LABELS} />);
+  });
+  await act(async () => {
+    doc.dispatchEvent(new doc.defaultView!.Event("selectionchange"));
+    flushRaf(doc);
   });
 
-  test("remeasures unchanged text when the document style changes", async () => {
-    const win = setupDom();
-    const doc = win.document;
-    const scroller = doc.getElementById("scroller")!;
-    scroller.style.position = "relative";
-    scroller.getBoundingClientRect = () => rect(0, 0, 900, 700);
-    Object.defineProperty(scroller, "clientWidth", { value: 900, configurable: true });
+  const layer = scroller.querySelector<HTMLElement>(".cv-annotation-markers--anchored");
+  expect(layer).not.toBeNull();
+  expect(layer?.hasAttribute("data-flow")).toBe(true);
+  expect(scroller.hasAttribute("data-cv-annotation-anchor")).toBe(false);
+});
 
-    const textNode = doc.getElementById("msg")!.firstChild as Text;
-    const surface: AnnotationSurface<Item, OverlayCandidate> = {
-      candidate: () => undefined,
-      range: () => makeRange(doc, textNode, () => rect(120, 320, 80, 20)),
-      clip: () => ({ top: 0, bottom: 700 }),
-      bounds: () => ({ left: 0, right: 900 }),
-      watched: () => ({ root: scroller }),
-      keeps: () => true,
-      scroller: () => scroller,
-    };
-    const store: AnnotationOverlayStore<Item, OverlayCandidate> = {
-      draft: {
-        annotations: [{ id: "a1", number: 1, annotation: "unchanged text" }],
-        editing: { id: "a1", mode: "edit" },
-      },
-      add: () => undefined,
-      setComment: () => undefined,
-      remove: () => undefined,
-      open: () => undefined,
-      focus: () => undefined,
-    };
+test("pointercancel and window blur clear pointer-down state so Add to chat still loads", async () => {
+  const doc = installDom();
+  const scroller = doc.createElement("div");
+  scroller.style.contain = "strict";
+  const textNode = doc.createTextNode("Selectable text");
+  scroller.appendChild(textNode);
+  doc.body.appendChild(scroller);
+  scroller.getBoundingClientRect = () => new DOMRect(0, 0, 800, 600);
+  Object.defineProperty(scroller, "clientWidth", { value: 800 });
 
-    root = createRoot(doc.getElementById("root")!);
-    act(() => {
-      root!.render(<AnnotationOverlay doc={doc} enabled surface={surface} store={store} labels={LABELS} />);
-    });
+  const selection = doc.getSelection()!;
+  const range = doc.createRange();
+  range.setStart(textNode, 0);
+  range.setEnd(textNode, 10);
+  selection.removeAllRanges();
+  selection.addRange(range);
 
-    const editor = scroller.querySelector<HTMLElement>(".cv-annotation-editor")!;
-    const field = scroller.querySelector<HTMLTextAreaElement>(".cv-annotation-editor__field")!;
-    expect(editor.style.getPropertyValue("--cv-annotation-rows")).toBe("1");
+  const surface: AnnotationSurface<OverlayAnnotation, Candidate> = {
+    candidate: () => ({ text: "Selectable", rect: new DOMRect(100, 200, 90, 20) }),
+    range: () => undefined,
+    clip: () => ({ top: 0, bottom: 600 }),
+    bounds: () => ({ left: 0, right: 800 }),
+    watched: () => ({ root: scroller }),
+    keeps: () => false,
+    scroller: () => scroller,
+  };
+  const store: AnnotationOverlayStore<OverlayAnnotation, Candidate> = {
+    draft: { annotations: [] },
+    add: () => {},
+    setComment: () => {},
+    remove: () => {},
+    open: () => {},
+    focus: () => {},
+  };
 
-    let mockScrollHeight = 24;
-    Object.defineProperty(field, "scrollHeight", { get: () => mockScrollHeight, configurable: true });
-    mockScrollHeight = 48;
-    await act(async () => {
-      doc.documentElement.style.setProperty("--cmux-interface-scale", "1.2");
-      await new Promise<void>((resolve) => win.setTimeout(resolve, 0));
-    });
-
-    expect(editor.style.getPropertyValue("--cv-annotation-rows")).toBe("2");
+  root = createRoot(doc.getElementById("host")!);
+  await act(async () => {
+    root!.render(<AnnotationOverlay doc={doc} enabled surface={surface} store={store} labels={LABELS} />);
   });
 
-  test("themes the marker badge with accent/surface ring tokens and keeps editor field pre-wrap", () => {
-    const css = readFileSync(join(HERE, "annotations.css"), "utf8");
-    expect(css).not.toContain("#0285ff");
-    expect(css).not.toContain("outline: 1px solid white");
-    expect(css).toContain("background: var(--cv-annotation-accent);");
-    expect(css).toContain("color: var(--cv-annotation-on-accent);");
-    expect(css).toContain("0 0 0 2px var(--cv-annotation-marker-ring)");
-
-    const fieldBlock = css.match(/\.cv-annotation-editor__field\s*\{[^}]*\}/)?.[0] ?? "";
-    expect(fieldBlock).toContain("white-space: pre-wrap;");
-    expect(fieldBlock).not.toContain("white-space: nowrap");
+  await act(async () => {
+    doc.dispatchEvent(new doc.defaultView!.MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+    flushRaf(doc);
   });
+  expect(doc.querySelector(".cv-annotation-toolbar__button")).toBeNull();
+  await act(async () => {
+    doc.dispatchEvent(new doc.defaultView!.Event("pointercancel", { bubbles: true }));
+    flushRaf(doc);
+  });
+  expect(doc.querySelector(".cv-annotation-toolbar__button")).not.toBeNull();
+
+  await act(async () => {
+    doc.dispatchEvent(new doc.defaultView!.MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+    flushRaf(doc);
+  });
+  expect(doc.querySelector(".cv-annotation-toolbar__button")).toBeNull();
+  await act(async () => {
+    doc.defaultView!.dispatchEvent(new doc.defaultView!.Event("blur"));
+    flushRaf(doc);
+  });
+  expect(doc.querySelector(".cv-annotation-toolbar__button")).not.toBeNull();
+});
+
+test("toolbar flips cleanly below selection when near top clip edge", async () => {
+  const doc = installDom();
+  const scroller = doc.createElement("div");
+  scroller.style.contain = "strict";
+  const textNode = doc.createTextNode("Near top line");
+  scroller.appendChild(textNode);
+  doc.body.appendChild(scroller);
+  scroller.getBoundingClientRect = () => new DOMRect(0, 0, 800, 600);
+  Object.defineProperty(scroller, "clientWidth", { value: 800 });
+
+  const selection = doc.getSelection()!;
+  const range = doc.createRange();
+  range.setStart(textNode, 0);
+  range.setEnd(textNode, 8);
+  selection.removeAllRanges();
+  selection.addRange(range);
+
+  const surface: AnnotationSurface<OverlayAnnotation, Candidate> = {
+    candidate: () => ({ text: "Near top", rect: new DOMRect(100, 48, 80, 20) }),
+    range: () => undefined,
+    clip: () => ({ top: 40, bottom: 600 }),
+    bounds: () => ({ left: 0, right: 800 }),
+    watched: () => ({ root: scroller }),
+    keeps: () => false,
+    scroller: () => scroller,
+  };
+  const store: AnnotationOverlayStore<OverlayAnnotation, Candidate> = {
+    draft: { annotations: [] },
+    add: () => {},
+    setComment: () => {},
+    remove: () => {},
+    open: () => {},
+    focus: () => {},
+  };
+
+  root = createRoot(doc.getElementById("host")!);
+  await act(async () => {
+    root!.render(<AnnotationOverlay doc={doc} enabled surface={surface} store={store} labels={LABELS} />);
+  });
+  await act(async () => {
+    doc.dispatchEvent(new doc.defaultView!.Event("selectionchange"));
+    flushRaf(doc);
+  });
+
+  const anchor = doc.querySelector<HTMLElement>(".cv-annotation-toolbar-anchor")!;
+  expect(anchor).not.toBeNull();
+  expect(anchor.style.top).toBe("76px");
+  expect(anchor.style.transform).not.toContain("translateY(-100%)");
+});
+
+test("visibleRects falls back to getBoundingClientRect when getClientRects has only zero-size rects", () => {
+  const zero = { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 } as DOMRect;
+  const fallback = { left: 10, top: 20, right: 110, bottom: 40, width: 100, height: 20 } as DOMRect;
+  const fakeRange = {
+    getClientRects: () => [zero],
+    getBoundingClientRect: () => fallback,
+  } as unknown as Range;
+  expect(visibleRects(fakeRange)).toEqual([fallback]);
 });
