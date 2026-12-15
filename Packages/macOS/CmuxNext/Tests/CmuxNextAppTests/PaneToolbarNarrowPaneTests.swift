@@ -138,15 +138,20 @@ import Testing
     @Test func innerPaneHasZeroIdleChevronGapAndRevealsOnPlusHoverWhileRightmostKeepsDragRoom() {
         _ = NSApplication.shared
         let tabs = [TabItem(id: TabID("t1"), title: "First"), TabItem(id: TabID("t2"), title: "Second")]
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 40), styleMask: [.borderless],
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 200),
+                              styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
         window.isReleasedWhenClosed = false
         defer { window.closeAfterTest() }
 
         let strip = TabStripView(model: TabStripModel(tabs: tabs, selectedID: TabID("t1")))
         strip.showsNewTabMenuButton = true
-        strip.frame = NSRect(x: 0, y: 0, width: 600, height: TabStripView.preferredHeight)
-        window.contentView = strip
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 600, height: 200))
+        strip.frame = NSRect(x: 0, y: 200 - TabStripView.preferredHeight, width: 600, height: TabStripView.preferredHeight)
+        container.addSubview(strip)
+        window.contentView = container
 
         // Inner pane: zero idle chevron space AND zero titlebarTrailingRoom.
         strip.touchesWindowTrailingEdge = false
@@ -168,13 +173,13 @@ import Testing
         #expect(strip.newTabMenuButton.alphaValue == 0, "leaving + and ⌄ hides ⌄ again")
 
         // Crowded inner pane: falls back inline inside + so ⌄ never clips or overlaps trailing toolbar.
-        strip.frame = NSRect(x: 0, y: 0, width: 320, height: TabStripView.preferredHeight)
+        strip.frame = NSRect(x: 0, y: 200 - TabStripView.preferredHeight, width: 320, height: TabStripView.preferredHeight)
         strip.layoutSubtreeIfNeeded()
         #expect(strip.newTabMenuButton.inline, "crowded inner pane falls back to inline chevron inside +")
         #expect(strip.newTabMenuButton.frame.maxX <= strip.bounds.width + 0.5)
 
         // Rightmost pane: preserves draggable titlebarTrailingRoom AND still hides chevron with zero chevron gap until hover.
-        strip.frame = NSRect(x: 0, y: 0, width: 320, height: TabStripView.preferredHeight)
+        strip.frame = NSRect(x: 0, y: 200 - TabStripView.preferredHeight, width: 320, height: TabStripView.preferredHeight)
         strip.touchesWindowTrailingEdge = true
         strip.layoutSubtreeIfNeeded()
         #expect(strip.titlebarTrailingRoom > 0, "rightmost pane preserves draggable titlebar area")
