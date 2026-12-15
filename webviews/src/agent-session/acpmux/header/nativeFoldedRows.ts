@@ -1,4 +1,5 @@
 import type { ChatMenuChild, ChatMenuItem } from "./chatHeaderToolsModel";
+import { HEADER_ACTIONS } from "./headerActions";
 import { HEADER_SYMBOLS } from "./headerSymbols";
 import type { HeaderQuickTool } from "./headerQuickTools";
 import { dispatchNativeRowTool, type NativeRowMenuItem, type RowToolBinding } from "./nativeRowTools";
@@ -23,12 +24,14 @@ export function nativeFoldedRows(
     const tool = tools.find((binding) => binding.tool.id === id)?.tool;
     if (!tool || id === "chat-menu") return [];
     const shown = quick.find((candidate) => candidate.id === id);
+    const shortcutAction = (HEADER_ACTIONS as Record<string, string | undefined>)[id];
     const children = tool.menu?.length ? childRows(id, tool.menu, run) : undefined;
     return [
       {
         key: `folded-${id}`,
         label: shown?.label ?? tool.label,
         icon: shown?.icon ?? ICON_FOR_SYMBOL.get(tool.symbol) ?? tool.symbol,
+        ...(shortcutAction ? { shortcutAction } : {}),
         disabled: !tool.enabled,
         ...(children ? { children } : { onSelect: () => run(id) }),
       },
@@ -41,10 +44,20 @@ function childRows(
   items: readonly NativeRowMenuItem[],
   run: (id: string, menuItemId?: string) => void,
 ): ChatMenuChild[] {
-  // A submenu row holds one level: a nested row's children come up beside it.
-  return items.flatMap((item) =>
+  // A submenu row holds one level: a nested group (e.g. a Needs you ask) keeps its label as a
+  // disabled header row above its actions so multiple asks remain distinguishable.
+  return items.flatMap((item, index) =>
     item.children?.length
-      ? childRows(id, item.children, run)
+      ? [
+          {
+            key: `folded-${id}-${item.id}-header`,
+            label: item.label,
+            disabled: true,
+            separatorBefore: index > 0 || item.separatorBefore,
+            onSelect: () => undefined,
+          },
+          ...childRows(id, item.children, run),
+        ]
       : [
           {
             key: `folded-${id}-${item.id}`,

@@ -209,6 +209,7 @@ public final class PaneToolbarView: NSView {
     }
 
     private func setNativeButtons(_ items: [PaneTabRowTool]) {
+        if let open = pagePopup?.id, !items.contains(where: { $0.id == open }) { endPagePopup() }
         nativeButtons.forEach { reveal.remove($0); $0.removeFromSuperview() }
         nativeGlassSurfaces.forEach { $0.removeFromSuperview() }
         nativeGlassSurfaces = []

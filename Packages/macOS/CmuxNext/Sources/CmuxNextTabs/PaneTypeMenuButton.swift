@@ -46,8 +46,18 @@ final class PaneTypeMenuButton: NSView {
     var inline = false {
         didSet { if oldValue != inline { needsLayout = true } }
     }
-    /// Whether the pointer is over it (the shared hover owner, ``PointerHover``).
-    var isHovered: Bool { pointer.isHovering }
+    /// Strip-driven hover so gliding from + onto ⌄ keeps reveal alive atomically with zero gap.
+    var stripHovered = false {
+        didSet {
+            guard oldValue != stripHovered else { return }
+            updateColors()
+            onHoverChange?(isHovered)
+        }
+    }
+    /// Whether the pointer is over it (the strip's synchronous hover or the shared ``PointerHover``).
+    var isHovered: Bool { stripHovered || pointer.isHovering }
+
+    func syncPointerHover() { pointer.refresh() }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -66,6 +76,10 @@ final class PaneTypeMenuButton: NSView {
         setAccessibilityLabel(Strings.axNewTab)
         setAccessibilityIdentifier("cmux.tabs.newTabMenu")
         themedToolTip = Strings.axNewTab
+        pointer.isHoverable = { [weak self] in
+            guard let self else { return false }
+            return self.alphaValue > 0 || !TabTunables.chevronOnHover.value
+        }
         pointer.refresh()
     }
 
@@ -132,7 +146,7 @@ final class PaneTypeMenuButton: NSView {
     }
 
     private func updateColors() {
-        let hovering = pointer.isHovering, pressed = isHighlighted
+        let hovering = isHovered, pressed = isHighlighted
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         performWithTheme {

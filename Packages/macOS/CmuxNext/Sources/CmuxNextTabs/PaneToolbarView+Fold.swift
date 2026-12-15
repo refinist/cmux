@@ -9,7 +9,10 @@ extension PaneToolbarView {
     /// The most the bar takes beside a chat's own tools in a pane `width` wide (``cap(width:tabsFloor:keep:)``), beside
     /// its strip's tabs at their readable floor (``TabStripView/readableFloor``; none while the strip hides). A pane of
     /// pinned buttons alone keeps half the pane (``fittedWidth(cap:)``).
+    /// Only a chat row with its "..." menu folds buttons before tabs shrink; non-chat panes (terminal, browser,
+    /// editor, settings) have no ellipsis to fold pinned buttons into and keep their half-pane cap.
     func cap(in width: CGFloat) -> CGFloat {
+        guard nativeItems.contains(where: { $0.id == "chat-menu" }) else { return max(0, width / 2) }
         let tabs = strip.map { $0.isHidden ? 0 : TabRowReadableFloor.width(of: $0) } ?? 0
         return Self.cap(width: width, tabsFloor: tabs, keep: unfoldableWidth)
     }

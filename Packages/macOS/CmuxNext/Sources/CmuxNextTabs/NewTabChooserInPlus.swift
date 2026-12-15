@@ -1,45 +1,79 @@
 import AppKit
 import CmuxNextDesign
 
-/// The + ⌄ with no room kept for a hidden ⌄ (Leo 2026-12-14: "there's this gap? i know the gap is for the chevron and
-/// stuff, but like... i feel like it's really awkward at narrower widths"): with `tabs.chevronOnHover` (the default) the
-/// ⌄ shows on hover inside the +'s own box, its trailing part, and the + leans to the box's leading side while it shows.
+/// The + ⌄ with no idle room kept for a hidden ⌄ (Leo 2026-12-14: "let's do the chevron hiding until you hover over
+/// the + sign thing!!! so we dont have so much unnecessary gap on the inner panes! the rightmost pane can still have
+/// a draggable area... but the chevron should be revealed on hover of the + sign and not take up space otherwise!"):
+/// with `tabs.chevronOnHover` (the default), the strip reserves only the + button's width. On hover of +, focus, or an
+/// open menu, ⌄ reveals beside + whenever room exists to its right (every rightmost pane and any uncrowded inner pane)
+/// and falls back inside the trailing part of +'s box only when a crowded inner pane has no room past +.
 @MainActor
 enum NewTabChooserInPlus {
-    /// The ⌄ draws inside the +'s box: it shows only on hover.
+    /// Hover-only chooser mode: the strip reserves zero idle width for ⌄.
     static func applies(_ strip: TabStripView) -> Bool { strip.showsTypeChooser && TabTunables.chevronOnHover.value }
 
-    /// The ⌄'s part of the + box, its trailing part.
-    static func width(_ strip: TabStripView) -> CGFloat { (strip.metrics.newTabButtonWidth * 0.45).rounded() }
-
-    /// The ⌄'s frame beside (or, ``applies(_:)``, inside) the + at `buttonFrame`.
-    static func frame(beside buttonFrame: CGRect, in strip: TabStripView) -> CGRect {
-        guard applies(strip) else {
-            return CGRect(x: buttonFrame.maxX, y: buttonFrame.minY, width: strip.newTabControlsWidth - buttonFrame.width,
-                          height: buttonFrame.height)
+    /// The ⌄ segment's width beside the +.
+    static func segmentWidth(_ strip: TabStripView) -> CGFloat {
+        switch strip.trailingButtons {
+        case .circles: strip.metrics.newTabButtonWidth
+        case .split: TabTrailingButtons.splitChevronWidth(plusWidth: strip.metrics.newTabButtonWidth)
+        case .plates, .glyphs, .merged: Metrics.smallIconSize + Metrics.space2
         }
-        let side = width(strip)
+    }
+
+    /// The ⌄'s width when drawn inline inside the + box on a crowded inner pane.
+    static func inlineWidth(_ strip: TabStripView) -> CGFloat { (strip.metrics.newTabButtonWidth * 0.45).rounded() }
+
+    /// True only when hover-only mode is active and there is not enough strip width right of + for a separate ⌄.
+    static func isInline(beside buttonFrame: CGRect, in strip: TabStripView) -> Bool {
+        applies(strip) && buttonFrame.maxX + segmentWidth(strip) > strip.bounds.width + 0.5
+    }
+
+    /// Current inline state from the strip's laid-out + frame.
+    static func isInline(_ strip: TabStripView) -> Bool {
+        isInline(beside: strip.newTabButton.frame, in: strip)
+    }
+
+    /// The ⌄'s frame beside (or, when crowded on an inner pane, inside) the + at `buttonFrame`, syncing button look.
+    static func frame(beside buttonFrame: CGRect, in strip: TabStripView) -> CGRect {
+        let inline = isInline(beside: buttonFrame, in: strip)
+        applyLook(inline: inline, to: strip)
+        guard inline else {
+            return CGRect(x: buttonFrame.maxX, y: buttonFrame.minY, width: segmentWidth(strip), height: buttonFrame.height)
+        }
+        let side = inlineWidth(strip)
         return CGRect(x: buttonFrame.maxX - side, y: buttonFrame.minY, width: side, height: buttonFrame.height)
     }
 
-    /// A hidden ⌄ inside the + never takes the +'s click.
+    /// A hidden ⌄ never intercepts clicks or window drags while unhovered.
     static func hits(_ strip: TabStripView) -> Bool { !applies(strip) || strip.newTabMenuButton.alphaValue > 0 }
 
-    /// Draws the ⌄ inside the + or beside it; true while the strip, not its reveal, sets the ⌄'s alpha.
+    /// Syncs the ⌄'s inline/split look; true while the strip, not its HoverReveal, owns the ⌄'s alpha.
     static func sync(_ strip: TabStripView) -> Bool {
-        strip.newTabMenuButton.inline = applies(strip)
-        lean(strip)
+        applyLook(inline: isInline(strip), to: strip)
         return HoverReveal.owner(of: strip.newTabMenuButton) == nil
     }
 
-    /// Shows or hides the ⌄, the + leaning aside while it shows inside its box.
+    /// Shows or hides the ⌄, leaning the + aside only when ⌄ draws inline inside +'s box.
     static func reveal(_ shows: Bool, in strip: TabStripView) {
-        strip.newTabMenuButton.alphaValue = shows ? 1 : 0
-        lean(strip)
+        let next: CGFloat = shows ? 1 : 0
+        if strip.newTabMenuButton.alphaValue != next {
+            strip.newTabMenuButton.alphaValue = next
+            strip.newTabMenuButton.syncPointerHover()
+        }
+        lean(inline: strip.newTabMenuButton.inline, in: strip)
     }
 
-    private static func lean(_ strip: TabStripView) {
-        let shows = applies(strip) && strip.newTabMenuButton.alphaValue > 0
-        strip.newTabButton.glyphLean = shows ? (width(strip) / 2).rounded() : 0
+    private static func applyLook(inline: Bool, to strip: TabStripView) {
+        if strip.newTabMenuButton.inline != inline { strip.newTabMenuButton.inline = inline }
+        let split = strip.showsTypeChooser && strip.trailingButtons == .split && !inline
+        if strip.newTabButton.splitSegment != split { strip.newTabButton.splitSegment = split }
+        lean(inline: inline, in: strip)
+    }
+
+    private static func lean(inline: Bool, in strip: TabStripView) {
+        let shows = inline && strip.newTabMenuButton.alphaValue > 0
+        let target = shows ? (inlineWidth(strip) / 2).rounded() : 0
+        if strip.newTabButton.glyphLean != target { strip.newTabButton.glyphLean = target }
     }
 }

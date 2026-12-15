@@ -73,7 +73,11 @@ extension TabStripView {
             if let closeID { cells[closeID]?.isCloseHovered = true }
         }
         setAudioHovered(id.flatMap { isInAudioButton($0, point) ? $0 : nil })
-        newTabButton.isHovered = !dragging && isInNewTabButton(point)
+        let overPlus = !dragging && isInNewTabButton(point)
+        let overChooser = !dragging && isInNewTabMenuButton(point)
+        if overChooser { newTabMenuButton.stripHovered = true }
+        newTabButton.isHovered = overPlus
+        if !overChooser { newTabMenuButton.stripHovered = false }
 
         // The coordinator hit-tests the pointer itself (`TabHoverCardController.target`).
         if moved, let window { hoverCards.pointerMoved(to: window.convertPoint(toScreen: convert(point, to: nil))) }
@@ -124,6 +128,7 @@ extension TabStripView {
         buttonReveal.pointerInStrip = false
         clearHover()
         newTabButton.isHovered = false
+        newTabMenuButton.stripHovered = false
         // Deferred relayout: tabs resize once the pointer has left the extended strip for the delay.
         if closingModeWidth != nil { closingWatch.pointerLeft() }
     }

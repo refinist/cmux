@@ -81,12 +81,7 @@ public final class TabStripView: NSView {
     var newTabLeadingGap: CGFloat { metrics.endGap(scale: window?.backingScaleFactor ?? 2) - 2 * metrics.tabBackgroundInset }
     var newTabControlsWidth: CGFloat {
         guard showsTypeChooser, !NewTabChooserInPlus.applies(self) else { return metrics.newTabButtonWidth }
-        // Circles: the ⌄ takes the +'s square, so both circles are one diameter. Split: classic's narrower segment.
-        switch trailingButtons {
-        case .circles: return metrics.newTabButtonWidth * 2
-        case .split: return metrics.newTabButtonWidth + TabTrailingButtons.splitChevronWidth(plusWidth: metrics.newTabButtonWidth)
-        case .plates, .glyphs, .merged: return metrics.newTabButtonWidth + Metrics.smallIconSize + Metrics.space2
-        }
+        return metrics.newTabButtonWidth + NewTabChooserInPlus.segmentWidth(self)
     }
     var windowControlsInset: CGFloat = 0
     var appliedEdgeLineCover: PaneEdgeLineCover.Insets = .zero
@@ -586,7 +581,7 @@ public final class TabStripView: NSView {
         if opensNewTabMenuOnPress { metrics.newTabButtonWidth += Metrics.space4 }
         trailingButtons = TabTunables.effectiveTrailingButtons
         newTabButton.hoverStyle = trailingButtons.hoverStyle
-        newTabButton.splitSegment = showsTypeChooser && trailingButtons == .split && !NewTabChooserInPlus.applies(self)
+        newTabButton.splitSegment = showsTypeChooser && trailingButtons == .split && !NewTabChooserInPlus.isInline(self)
         newTabMenuButton.style = trailingButtons
         syncNewTabControlsVisibility()
         updateChooserReveal()
