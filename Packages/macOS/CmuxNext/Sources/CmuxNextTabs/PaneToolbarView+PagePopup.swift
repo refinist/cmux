@@ -21,6 +21,10 @@ extension PaneToolbarView {
         return true
     }
 
+    func prunePagePopup(for items: [PaneTabRowTool]) {
+        if let open = pagePopup?.id, !items.contains(where: { $0.id == open }) { endPagePopup() }
+    }
+
     func endPagePopup() {
         pagePopup?.hold?.release()
         pagePopup = nil
