@@ -37,6 +37,9 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// One stage-summary row: its name and how to read its time from a frame.
+type StageRow<'a> = (&'a str, &'a dyn Fn(&FrameStages) -> Option<u64>);
+
 /// Median milliseconds of each host stage over the frames a key caused:
 /// input dispatch to Chromium's capture, capture to the pipe message, the
 /// loop's queue, base64, JPEG decode, I420, encode, send.
@@ -50,7 +53,7 @@ fn stage_summary(stages: &[FrameStages]) -> String {
     };
     let d = |a: u64, b: u64| Some(b.saturating_sub(a));
     let mut out = format!("stage_frames={} keyed={}\n", stages.len(), keyed.len());
-    let rows: [(&str, &dyn Fn(&FrameStages) -> Option<u64>); 10] = [
+    let rows: [StageRow; 10] = [
         ("input_rx_to_sent", &|s| d(s.input_rx_us?, s.input_sent_us?)),
         ("input_to_capture", &|s| d(s.input_sent_us?, s.captured_us?)),
         ("capture_to_arrive", &|s| d(s.captured_us?, s.arrived_us)),
