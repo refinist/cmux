@@ -1040,8 +1040,7 @@ export function ModelPicker(given: ModelPickerProps) {
   const selected = starredView
     ? undefined
     : (harnesses.find((entry) => entry.ids.includes(selectedHarness ?? "")) ?? current);
-  const selectedSetup =
-    selected && !cloudServed ? props.setups?.[selected.acpmuxHarness ?? selected.id] : undefined;
+  const selectedSetup = selected && !cloudServed ? props.setups?.[selected.acpmuxHarness ?? selected.id] : undefined;
   const fastLocked = Boolean(
     (selected && cloudDisconnected(selected)) || (currentEntry && cloudDisconnected(currentEntry)),
   );
@@ -2732,7 +2731,12 @@ export function ModelPicker(given: ModelPickerProps) {
                       )}
                     </span>
                     {selectedSetup.actions.map((action) => (
-                      <button key={action.label} type="button" className="acpmux-cols-update-action" onClick={action.run}>
+                      <button
+                        key={action.label}
+                        type="button"
+                        className="acpmux-cols-update-action"
+                        onClick={action.run}
+                      >
                         {action.label}
                       </button>
                     ))}
@@ -2754,7 +2758,11 @@ export function ModelPicker(given: ModelPickerProps) {
                           install();
                         }}
                       >
-                        <span className="acpmux-menu-label flex-1 truncate">{selected.id === "vercel-ai-gateway" ? t("permission.external.openSettings") : t("harnesses.install")}</span>
+                        <span className="acpmux-menu-label flex-1 truncate">
+                          {selected.id === "vercel-ai-gateway"
+                            ? t("permission.external.openSettings")
+                            : t("harnesses.install")}
+                        </span>
                       </Button>
                     )}
                   </>
@@ -2810,7 +2818,10 @@ export function ModelPicker(given: ModelPickerProps) {
                       </div>
                     )}
                   </>
-                ) : selected && !searching && !starredView && (blockedProbe(selected) || (selected.checking && !selected.models.length)) ? (
+                ) : selected &&
+                  !searching &&
+                  !starredView &&
+                  (blockedProbe(selected) || (selected.checking && !selected.models.length)) ? (
                   <>
                     <div className={emptyNote}>{selected.checking ? statusTexts.checking : unavailableText}</div>
                     {catalogRefresh && (

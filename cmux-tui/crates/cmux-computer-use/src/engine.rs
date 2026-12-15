@@ -1305,8 +1305,7 @@ impl Engine {
                 ),
             ));
         };
-        let (w, h) =
-            (g.width as f64 * g.points_per_pixel, g.height as f64 * g.points_per_pixel_y);
+        let (w, h) = (g.width as f64 * g.points_per_pixel, g.height as f64 * g.points_per_pixel_y);
         if (w - window.frame.width).abs() > 2.0 || (h - window.frame.height).abs() > 2.0 {
             return Err(ToolOutput::error(
                 "window_resized",
